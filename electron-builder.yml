@@ -1,0 +1,17 @@
+appId: app.metroplayer.desktop
+productName: Metro Player
+directories:
+  output: dist
+files:
+  - src/**
+  - package.json
+linux:
+  target:
+    - AppImage
+    - deb
+  category: AudioVideo
+  synopsis: A desktop player for your music, videos, pictures and podcasts
+win:
+  target: nsis
+mac:
+  category: public.app-category.music

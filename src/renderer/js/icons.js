@@ -1,0 +1,28 @@
+const sv = (p) => `<svg viewBox="0 0 24 24" aria-hidden="true">${p}</svg>`;
+
+export const I = {
+    back: sv('<path d="M14 7l-5 5 5 5M9.5 12H18"/>'),
+    play: sv('<path class="f" d="M8.5 6v12l9.5-6z"/>'),
+    pause: sv('<path class="f" d="M7.5 6h3.2v12H7.5zM13.3 6h3.2v12h-3.2z"/>'),
+    prev: sv('<path class="f" d="M17.5 6.5v11L9.5 12zM6.5 6.5h2v11h-2z"/>'),
+    next: sv('<path class="f" d="M6.5 6.5v11l8-5.5zM15.5 6.5h2v11h-2z"/>'),
+    shuffle: sv('<path d="M4 7h3.5l9 10H20M4 17h3.5l2.6-2.9M13.9 9.9 16.5 7H20M17.5 4.5 20 7l-2.5 2.5M17.5 14.5 20 17l-2.5 2.5"/>'),
+    repeat: sv('<path d="M5 11V9.5A2.5 2.5 0 0 1 7.5 7H18M15.5 4.5 18 7l-2.5 2.5M19 13v1.5a2.5 2.5 0 0 1-2.5 2.5H6M8.5 19.5 6 17l2.5-2.5"/>'),
+    vol: sv('<path d="M4 9.5h3l4-3.5v12l-4-3.5H4zM15 9a4 4 0 0 1 0 6M17.5 6.5a7.5 7.5 0 0 1 0 11"/>'),
+    mute: sv('<path d="M4 9.5h3l4-3.5v12l-4-3.5H4zM15.5 9.5l5 5M20.5 9.5l-5 5"/>'),
+    heart: sv('<path d="M12 19.2s-7.2-4.5-7.2-9.6A4 4 0 0 1 12 7.4a4 4 0 0 1 7.2 2.2c0 5.1-7.2 9.6-7.2 9.6z"/>'),
+    broken: sv('<path d="M12 19.2s-7.2-4.5-7.2-9.6A4 4 0 0 1 12 7.4a4 4 0 0 1 7.2 2.2c0 5.1-7.2 9.6-7.2 9.6z"/><path d="M12 7.4 10.4 11l2.6 2-1.6 3.4"/>'),
+    device: sv('<rect x="7.5" y="2.5" width="9" height="19" rx=".6"/><rect class="scr" x="9.3" y="4.4" width="5.4" height="7.4"/><circle cx="12" cy="16.7" r="2.1"/>'),
+    phone: sv('<rect x="7" y="2.5" width="10" height="19" rx=".6"/><rect class="scr" x="7.6" y="6.1" width="8.8" height="11.8" stroke="none"/><path d="M7 5.5h10M7 18.5h10M11 20h2"/>'),
+    disc: sv('<circle cx="12" cy="12.5" r="9"/><circle cx="12" cy="12.5" r="2.4"/><path d="M12 6.3a6.2 6.2 0 0 1 6.2 6.2" opacity=".55"/>'),
+    search: sv('<circle cx="10.5" cy="10.5" r="5.5"/><path d="M15 15l4.5 4.5"/>'),
+    mosaic: sv('<rect x="3.5" y="3.5" width="8" height="8"/><rect x="13.5" y="3.5" width="7" height="4"/><rect x="13.5" y="9.5" width="7" height="11"/><rect x="3.5" y="13.5" width="8" height="7"/>'),
+    compact: sv('<rect x="3" y="6" width="18" height="12" rx="1"/><path class="f" d="M12 12.5h7V16h-7z"/>'),
+    expand: sv('<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/>'),
+    dj: sv('<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2"/><path d="M12 3.5v3.2M18 6l-2.2 2.2"/>'),
+    close: sv('<path d="M6 6l12 12M18 6 6 18"/>'),
+    min: sv('<path d="M6 12.5h12"/>'),
+    max: sv('<rect x="6" y="6" width="12" height="12"/>'),
+    restore: sv('<rect x="5" y="8.5" width="10.5" height="10.5"/><path d="M8.5 8.5V5h10.5v10.5h-3.5"/>'),
+    slideshow: sv('<rect x="3.5" y="5" width="17" height="12"/><path class="f" d="M10 8.5v5l4.5-2.5z"/><path d="M8 20h8"/>'),
+};
