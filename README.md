@@ -111,3 +111,13 @@ network requests.
 - App icon (`build/icon.png` is used when present).
 - Editing tags, deleting files from the collection.
 - Downloading podcast episodes for offline listening.
+
+## License
+
+Copyright (C) 2026 Alek Carnell
+
+Metro Player is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License
+as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+It comes with no warranty. See [LICENSE](LICENSE).
+
+Open Sans is under the SIL Open Font License 1.1.
