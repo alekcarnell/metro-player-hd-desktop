@@ -1,7 +1,7 @@
 'use strict';
 // Metro Player main process: window, app:// and media:// protocols, IPC.
 
-const { app, BrowserWindow, Menu, ipcMain, dialog, protocol, net, nativeTheme, shell } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog, protocol, session, nativeTheme, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
@@ -13,7 +13,8 @@ const { Podcasts } = require('./podcasts');
 const { Devices, SYNC_KINDS, SLOTS, matchFiles } = require('./devices');
 const { WirelessSync } = require('./wireless');
 const { safeJoin, mimeFor, parseRange } = require('./paths');
-const { cleanPlaylists } = require('./playlists');
+const { cleanPlaylists, buildM3u8 } = require('./playlists');
+const { isPrivateHost } = require('./netguard');
 
 if (process.env.METRO_USER_DATA) app.setPath('userData', process.env.METRO_USER_DATA);
 
@@ -92,6 +93,7 @@ async function serveLocal(file, request, { cache = false } = {}) {
         'Content-Type': mimeFor(file),
         'Accept-Ranges': 'bytes',
         'Access-Control-Allow-Origin': APP_ORIGIN,
+        'X-Content-Type-Options': 'nosniff',
     };
     if (cache) headers['Cache-Control'] = 'max-age=31536000, immutable';
     const rangeHeader = request.headers.get('range');
@@ -106,14 +108,44 @@ async function serveLocal(file, request, { cache = false } = {}) {
     return new Response(Readable.toWeb(fs.createReadStream(file)), { status: 200, headers });
 }
 
-async function proxyEpisode(url, request) {
+const resolveHost = async (name) => (await session.defaultSession.resolveHost(name)).endpoints.map((e) => e.address);
+
+/**
+ * Podcast requests go through sessions of their own, which keep no cookies. A feed from the
+ * internet can name any address for its picture and episodes (or redirect to one), so its session
+ * refuses this computer and the home network: a feed mustn't be able to call the router. A feed
+ * that is itself on the home network, like a home media server's, may use either.
+ */
+function podcastSession(lan) {
+    const ses = session.fromPartition(lan ? 'podcasts-lan' : 'podcasts');
+    if (!lan && !ses.guarded) {
+        ses.guarded = true;
+        // Called for redirects too.
+        ses.webRequest.onBeforeRequest((details, cb) => {
+            const { protocol: scheme, hostname } = new URL(details.url);
+            if (scheme !== 'http:' && scheme !== 'https:') { cb({ cancel: true }); return; }
+            isPrivateHost(hostname, resolveHost).then((no) => cb({ cancel: no }), () => cb({ cancel: true }));
+        });
+    }
+    return ses;
+}
+
+/** Fetches an address that came out of the feed at `from` (the feed's own address for the feed itself). */
+async function podcastFetch(url, options, from) {
+    const lan = await isPrivateHost(new URL(from).hostname, resolveHost);
+    return podcastSession(lan).fetch(url, { ...options, credentials: 'omit' });
+}
+
+async function proxyEpisode(url, request, feedUrl) {
     const headers = {};
     const range = request.headers.get('range');
     if (range) headers.Range = range;
     try {
-        const res = await net.fetch(url, { headers });
-        const out = new Headers({ 'Access-Control-Allow-Origin': APP_ORIGIN });
-        for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+        const res = await podcastFetch(url, { headers }, feedUrl);
+        const out = new Headers({ 'Access-Control-Allow-Origin': APP_ORIGIN, 'X-Content-Type-Options': 'nosniff' });
+        const type = res.headers.get('content-type') || '';
+        out.set('content-type', /^(audio|video)\/[\w.+-]+/i.test(type) ? type : 'application/octet-stream'); // never a page
+        for (const k of ['content-length', 'content-range', 'accept-ranges']) {
             const v = res.headers.get(k);
             if (v) out.set(k, v);
         }
@@ -174,7 +206,7 @@ async function serveMedia(request) {
     }
     case 'episode': {
         const target = podcasts.enclosure(a, b);
-        return target ? proxyEpisode(target, request) : notFound();
+        return target ? proxyEpisode(target, request, podcasts.find(a).url) : notFound();
     }
     default:
         return notFound();
@@ -376,7 +408,17 @@ async function scanDevice(slot, { full = false } = {}) {
     return r;
 }
 
+/** Calls from anything but the app's own page are refused. There's nowhere else for one to come from; this is in case. */
+function fromApp(e) {
+    const f = e.senderFrame;
+    return Boolean(f) && e.sender === win?.webContents && f === e.sender.mainFrame && f.url.startsWith(`${APP_ORIGIN}/`);
+}
+
 function registerIpc() {
+    const handle = (channel, fn) => ipcMain.handle(channel, (e, ...args) => {
+        if (!fromApp(e)) throw new Error('Not allowed.');
+        return fn(e, ...args);
+    });
     // have: the key of the collection the window kept from last time (see Library.forWindow).
     const bootData = (opts) => ({
         library: library.forWindow({ full: true, have: typeof opts?.libraryKey === 'string' ? opts.libraryKey : null }),
@@ -391,12 +433,12 @@ function registerIpc() {
         maximized: win.isMaximized(),
         platform: process.platform,
     });
-    ipcMain.handle('boot', (_e, opts) => {
+    handle('boot', (_e, opts) => {
         afterBoot();
         return bootData(opts);
     });
 
-    ipcMain.handle('state:set', (_e, patch) => {
+    handle('state:set', (_e, patch) => {
         if (!patch || typeof patch !== 'object') return false;
         for (const [k, v] of Object.entries(patch)) {
             if (STATE_KEYS.has(k) && (v === null || typeof v === 'object')) state.data[k] = v;
@@ -405,7 +447,7 @@ function registerIpc() {
         return true;
     });
 
-    ipcMain.handle('settings:set', (_e, patch) => {
+    handle('settings:set', (_e, patch) => {
         const s = state.data.settings;
         if (patch && typeof patch === 'object') {
             for (const [k, v] of Object.entries(patch)) {
@@ -421,11 +463,11 @@ function registerIpc() {
         return s;
     });
 
-    ipcMain.handle('library:rescan', () => { library.scan(); return true; });
+    handle('library:rescan', () => { library.scan(); return true; });
 
     // Library locations (see libraries.js). Each call answers with the libraries as they now are.
     const LIB_TITLES = { music: 'Music', videos: 'Videos', pictures: 'Pictures', podcasts: 'Podcasts', audiobooks: 'Audiobooks' };
-    ipcMain.handle('libraries:choose', async (_e, type) => {
+    handle('libraries:choose', async (_e, type) => {
         const lib = state.data.libraries;
         if (!Libraries.TYPES.includes(type)) return lib;
         try {
@@ -444,12 +486,12 @@ function registerIpc() {
         }
         return state.data.libraries;
     });
-    ipcMain.handle('libraries:remove', (_e, type, p) => {
+    handle('libraries:remove', (_e, type, p) => {
         const lib = state.data.libraries;
         if (lib[type]?.includes(p)) { Libraries.removeLocation(lib, type, p); librariesChanged([p]); }
         return lib;
     });
-    ipcMain.handle('libraries:separate', (_e, on) => {
+    handle('libraries:separate', (_e, on) => {
         const lib = state.data.libraries;
         if (on) { lib.separate = true; state.save(); return lib; }
         const dropped = Libraries.TYPES.flatMap((t) => lib[t].slice(1));
@@ -457,9 +499,9 @@ function registerIpc() {
         librariesChanged(dropped);
         return lib;
     });
-    ipcMain.handle('app:version', () => require('../../package.json').version);
+    handle('app:version', () => require('../../package.json').version);
 
-    ipcMain.handle('video:info', (_e, id, info) => {
+    handle('video:info', (_e, id, info) => {
         const prefix = 'data:image/jpeg;base64,';
         let jpeg = null;
         if (typeof info?.thumb === 'string' && info.thumb.startsWith(prefix) && info.thumb.length < 3e6) {
@@ -468,18 +510,18 @@ function registerIpc() {
         return library.setVideoInfo(String(id), { duration: Number(info?.duration), jpeg, failed: Boolean(info?.failed) });
     });
 
-    ipcMain.handle('podcast:subscribe', async (_e, url) => {
+    handle('podcast:subscribe', async (_e, url) => {
         try { const f = await podcasts.subscribe(String(url || '')); return { ok: true, id: f.id, title: f.title }; }
         catch (err) { return { ok: false, error: err.message }; }
     });
-    ipcMain.handle('podcast:refresh', (_e, id) => podcasts.refresh(typeof id === 'string' ? id : undefined));
-    ipcMain.handle('podcast:remove', (_e, id) => podcasts.remove(String(id)));
-    ipcMain.handle('podcast:played', (_e, epId, played) => podcasts.setPlayed(String(epId), Boolean(played)));
+    handle('podcast:refresh', (_e, id) => podcasts.refresh(typeof id === 'string' ? id : undefined));
+    handle('podcast:remove', (_e, id) => podcasts.remove(String(id)));
+    handle('podcast:played', (_e, epId, played) => podcasts.setPlayed(String(epId), Boolean(played)));
 
     // Everything, for a window that started from its kept collection and now needs the records (a scan changed something).
-    ipcMain.handle('library:full', () => library.forWindow({ full: true }));
-    ipcMain.handle('device:info', (_e, slot) => (validSlot(slot) ? devices.info(slot) : null));
-    ipcMain.handle('device:choose', async (_e, slot) => {
+    handle('library:full', () => library.forWindow({ full: true }));
+    handle('device:info', (_e, slot) => (validSlot(slot) ? devices.info(slot) : null));
+    handle('device:choose', async (_e, slot) => {
         if (!validSlot(slot)) return null;
         const r = await dialog.showOpenDialog(win, {
             title: slot === 'device' ? 'Choose the folder on your player' : 'Choose the folder on your phone',
@@ -494,8 +536,8 @@ function registerIpc() {
         }
         return devices.info(slot);
     });
-    ipcMain.handle('device:forget', (_e, slot) => { if (validSlot(slot)) { devices.forget(slot); send('device:synced', syncedMap()); } return validSlot(slot) ? devices.info(slot) : null; });
-    ipcMain.handle('device:link', (_e, slot, phoneId) => {
+    handle('device:forget', (_e, slot) => { if (validSlot(slot)) { devices.forget(slot); send('device:synced', syncedMap()); } return validSlot(slot) ? devices.info(slot) : null; });
+    handle('device:link', (_e, slot, phoneId) => {
         if (!validSlot(slot) || !devices.get(slot)) return null;
         const phones = wireless.store.data.phones;
         if (phoneId !== null && !phones.some((p) => p.id === phoneId)) return null;
@@ -506,8 +548,8 @@ function registerIpc() {
         send('wireless:changed', wireless.info());
         return devices.info(slot);
     });
-    ipcMain.handle('device:scan', (_e, slot, full) => (validSlot(slot) ? scanDevice(slot, { full: full === true }) : null));
-    ipcMain.handle('device:sync', async (_e, slot, ids, playlists) => {
+    handle('device:scan', (_e, slot, full) => (validSlot(slot) ? scanDevice(slot, { full: full === true }) : null));
+    handle('device:sync', async (_e, slot, ids, playlists) => {
         if (!validSlot(slot)) return { ok: false, error: 'Unknown device.' };
         try {
             library.hold();
@@ -520,8 +562,8 @@ function registerIpc() {
         }
     });
 
-    ipcMain.handle('device:playlists', (_e, key) => playlistsOn(key));
-    ipcMain.handle('device:delete', async (_e, key, ids) => {
+    handle('device:playlists', (_e, key) => playlistsOn(key));
+    handle('device:delete', async (_e, key, ids) => {
         try {
             return { ok: true, ...await deleteFrom(key, [...new Set(idList(ids))]) };
         } catch (err) {
@@ -532,21 +574,21 @@ function registerIpc() {
     });
 
     // Wireless sync: pairing phones that run Metro Player (see wireless.js).
-    ipcMain.handle('wireless:info', () => wireless.info());
-    ipcMain.handle('wireless:enable', async (_e, on) => {
+    handle('wireless:info', () => wireless.info());
+    handle('wireless:enable', async (_e, on) => {
         try { return await wireless.setEnabled(on === true); } catch (err) { report('Wireless sync couldn’t start', err); return wireless.info(); }
     });
-    ipcMain.handle('wireless:pair', () => {
+    handle('wireless:pair', () => {
         try { return wireless.openPairing(); } catch (err) { return { error: err.message }; }
     });
-    ipcMain.handle('wireless:unpair', () => { wireless.closePairing(); return true; });
-    ipcMain.handle('wireless:forget', (_e, id) => (typeof id === 'string' ? wireless.forget(id) : false));
-    ipcMain.handle('wireless:scan', (_e, id) => (typeof id === 'string' ? wireless.requestInventory(id) : false));
-    ipcMain.handle('wireless:queue', (_e, phoneId, ids, playlists) => {
+    handle('wireless:unpair', () => { wireless.closePairing(); return true; });
+    handle('wireless:forget', (_e, id) => (typeof id === 'string' ? wireless.forget(id) : false));
+    handle('wireless:scan', (_e, id) => (typeof id === 'string' ? wireless.requestInventory(id) : false));
+    handle('wireless:queue', (_e, phoneId, ids, playlists) => {
         try { return { ok: true, ...wireless.queue(String(phoneId), idList(ids), cleanPlaylists(playlists)) }; } catch (err) { return { ok: false, error: err.message }; }
     });
 
-    ipcMain.handle('playlist:save', async (_e, ids) => {
+    handle('playlist:save', async (_e, ids) => {
         const rows = idList(ids).map((id) => [library.pathFor(id, 'track'), library.recordFor(id)]).filter(([p]) => p);
         if (!rows.length) return { ok: false, error: 'The burn list is empty.' };
         let dir = app.getPath('home');
@@ -557,19 +599,19 @@ function registerIpc() {
             filters: [{ name: 'Playlist', extensions: ['m3u8', 'm3u'] }],
         });
         if (r.canceled || !r.filePath) return { ok: false, canceled: true };
-        const body = '#EXTM3U\n' + rows.map(([p, rec]) => `#EXTINF:${rec.duration ?? -1},${rec.artist} - ${rec.title}\n${p}`).join('\n') + '\n';
+        const body = buildM3u8({ name: 'Burn list' }, rows.map(([p, rec]) => ({ path: p, duration: rec.duration, artist: rec.artist, title: rec.title })));
         await fsp.writeFile(r.filePath, body, 'utf8');
         return { ok: true, file: path.basename(r.filePath) };
     });
 
-    ipcMain.handle('file:show', (_e, id) => {
+    handle('file:show', (_e, id) => {
         const p = library.pathFor(String(id));
         if (p) shell.showItemInFolder(p);
         return Boolean(p);
     });
 
-    ipcMain.on('win', (_e, action, arg) => {
-        if (!win) return;
+    ipcMain.on('win', (e, action, arg) => {
+        if (!win || !fromApp(e)) return;
         if (action === 'minimize') win.minimize();
         else if (action === 'maximize') { if (compactFrom) return; win.isMaximized() ? win.unmaximize() : win.maximize(); }
         else if (action === 'close') win.close();
@@ -634,7 +676,7 @@ if (!app.requestSingleInstanceLock()) {
         library = new Library({ dataDir, getLibraries: () => state.data.libraries });
         podcasts = new Podcasts({
             file: path.join(dataDir, 'podcasts.json'),
-            fetch: (u, o) => net.fetch(u, o),
+            fetch: podcastFetch,
             saveArt: (buf, type) => library.saveArt(buf, type),
         });
         devices = new Devices({ state, library, dataDir });

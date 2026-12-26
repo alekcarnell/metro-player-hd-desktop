@@ -6,6 +6,15 @@ files:
   - src/**
   - package.json
   - build/icon.png
+# Turns off Electron's ways of running other code as this app: as plain Node, through NODE_OPTIONS or
+# --inspect, or from an app folder put beside the packaged one.
+electronFuses:
+  runAsNode: false
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+  grantFileProtocolExtraPrivileges: false
 extraResources:
   - LICENSE
 # No version in the file names, so the website can link to releases/latest/download/<name>.
@@ -21,6 +30,8 @@ linux:
   maintainer: Alek Carnell <176405952+alekcarnell@users.noreply.github.com>
   vendor: Alek Carnell
 appImage:
+  # electron-builder adds --no-sandbox here unless told otherwise. AppRun adds it itself on systems that need it.
+  executableArgs: []
   artifactName: Metro-Player-HD-linux-x86_64.AppImage
 # These lists replace electron-builder's own, which leave out libgbm and ALSA: without them the app can't start.
 deb:

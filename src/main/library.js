@@ -28,6 +28,9 @@ const ART_CHECK_DELAY_MS = 20 * 1000; // the art check starts this long after op
 const IMG_EXT = { 'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' };
 const MAX_ART_BYTES = 8 * 1024 * 1024;
 const MAX_THUMB_SOURCE_BYTES = 64 * 1024 * 1024;
+// Pictures are decoded for thumbnails in the main process at 4 bytes a pixel. A small file can claim to be
+// enormous, so past this many pixels the window (which is sandboxed) is given the original instead.
+const MAX_DECODE_PIXELS = 120e6;
 // Album art in grids and lists is drawn at most about 160 px wide, so a 320 px copy is sharp on a
 // HiDPI screen and far quicker to decode than a 3000 px scan. Art this small is served as it is.
 const ART_THUMB_PX = 320;
@@ -62,6 +65,21 @@ function trimToImage(buf) {
         }
     }
     return buf;
+}
+
+/** The number of pixels a PNG or JPEG says it has, from its header; 0 for anything else. */
+function pixelCount(buf) {
+    if (buf.length > 24 && buf.readUInt32BE(0) === 0x89504e47) return buf.readUInt32BE(16) * buf.readUInt32BE(20);
+    if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return 0;
+    for (let i = 2; i + 9 < buf.length;) {
+        if (buf[i] !== 0xff) { i++; continue; }
+        const marker = buf[i + 1];
+        if (marker === 0xff) { i++; continue; } // padding
+        // The frame header; C4, C8 and CC are other things.
+        if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) return buf.readUInt16BE(i + 5) * buf.readUInt16BE(i + 7);
+        i += marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8) ? 2 : 2 + buf.readUInt16BE(i + 2);
+    }
+    return 0;
 }
 
 const clean = (s) => (typeof s === 'string' ? s.replace(/\u0000/g, '').trim() : '');
@@ -772,6 +790,8 @@ class Library extends EventEmitter {
             }
             if (!hit) continue;
             try {
+                const st = await fsp.stat(hit);
+                if (!st.isFile() || st.size > MAX_ART_BYTES) continue; // not a pipe, or too big to keep anyway
                 const ext = path.extname(hit).toLowerCase();
                 const art = await this.saveArt(await fsp.readFile(hit),
                     ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'image/jpeg');
@@ -864,7 +884,7 @@ class Library extends EventEmitter {
             if (await ready()) return out; // made while this one waited
             const buf = trimToImage(await fsp.readFile(src));
             const keep = () => { (this.smallArt ||= new Set()).add(name); return src; };
-            if (buf.length <= SMALL_ART_BYTES) return keep();
+            if (buf.length <= SMALL_ART_BYTES || pixelCount(buf) > MAX_DECODE_PIXELS) return keep();
             const { nativeImage } = require('electron');
             const img = nativeImage.createFromBuffer(buf);
             if (img.isEmpty()) return keep();
@@ -911,6 +931,7 @@ class Library extends EventEmitter {
         return this.thumbLimit(async () => {
             if ((rec.size || 0) > MAX_THUMB_SOURCE_BYTES) return null;
             const buf = await fsp.readFile(p);
+            if (pixelCount(buf) > MAX_DECODE_PIXELS) return p;
             const { nativeImage } = require('electron');
             const img = nativeImage.createFromBuffer(buf);
             if (img.isEmpty()) return p; // a format nativeImage can't decode: let Chromium show the original
@@ -993,4 +1014,4 @@ class Library extends EventEmitter {
     }
 }
 
-module.exports = { chapterList, Library, isNetworkFolder, limiter, trimToImage, coverRank, pickCover, frontCover, titleFromFile, trackNoFromFile, folderTags, folderLabel, trackRecord };
+module.exports = { chapterList, Library, isNetworkFolder, limiter, trimToImage, pixelCount, coverRank, pickCover, frontCover, titleFromFile, trackNoFromFile, folderTags, folderLabel, trackRecord };

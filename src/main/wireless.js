@@ -11,20 +11,24 @@
 //   - Pairing needs a short one-time code shown on the desktop and typed into
 //     the phone. The phone finds the desktop over mDNS (below).
 //   - The code itself never crosses the network. Each side proves it knows it
-//     with an HMAC over both certificate fingerprints:
-//       proof = HMAC-SHA256(code, "metro-pair-v1|<role>|<desktop fp>|<phone fp>")
+//     with an HMAC over both certificate fingerprints, keyed with a slow hash of the code:
+//       key   = PBKDF2-SHA256(code, "metro-pair-v2|<desktop fp>|<phone fp>", 200,000 rounds)
+//       proof = HMAC-SHA256(key, "metro-pair-v2|<role>|<desktop fp>|<phone fp>")
 //     where role is "phone" or "desktop". Someone in the middle sees different
 //     fingerprints from each side, so their proofs can't match, and they never
 //     learn the code. The desktop's proof back tells the phone it reached the
 //     computer whose screen showed the code; from then on it pins that fingerprint.
 //   - The code is 10 characters from an alphabet with no 0, O, 1, I or L, so
-//     nothing can be misread (about 49 bits: too many to guess offline inside
-//     the 10 minutes a code lasts).
+//     nothing can be misread: about 49 bits. Another computer on the network can pose as
+//     this one and collect a phone's proof to try codes against. The slow hash is what
+//     keeps that hopeless inside the 10 minutes a code lasts; with a plain HMAC (v1),
+//     a hundred rented graphics cards could have done it.
 //   - A code lasts 10 minutes and allows 5 wrong tries, then it stops working.
+//   - Only devices on this computer's own networks are answered (netguard.js).
 //
 // Protocol v1 (JSON over HTTPS, client certificate required)
-//   GET  /v1/hello  → { app, protocol, id, name, paired, pairing }   anyone
-//   POST /v1/pair   { name, proof } → { id, name, deviceId, proof }   while pairing
+//   GET  /v1/hello  → { app, protocol, pair, id, name, paired, pairing }   anyone; pair: the proofs' version
+//   POST /v1/pair   { v: 2, name, proof } → { id, name, deviceId, proof }   while pairing
 //   GET  /v1/ping   → { ok, name }                                    paired phones only
 //   POST /v1/unpair → { ok }   the phone forgets the desktop and asks to be forgotten too
 //   GET  /v1/events → text/event-stream, kept open while Metro Player is open on the phone.
@@ -58,13 +62,17 @@ const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
+const { promisify } = require('util');
 const { Bonjour } = require('bonjour-service');
 const { JsonStore } = require('./store');
 const { makeSelfSigned, fingerprint } = require('./selfcert');
 const { parseRange, mimeFor } = require('./paths');
+const { isLocalPeer } = require('./netguard');
 const { destRel, fileKey, strangerSong } = require('./devices');
 
 const PROTOCOL = 1;
+const PAIR_VERSION = 2; // how proofs are made; phones that make them another way are told to update
+const PAIR_ROUNDS = 200000;
 const DEFAULT_PORT = 52740;
 // Digits 2-9 and letters without I, L, O or U: nothing that looks like another character.
 const CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -102,9 +110,14 @@ function normCode(s) {
 
 const formatCode = (code) => `${code.slice(0, 5)}-${code.slice(5)}`;
 
-/** HMAC proof that `role` ("phone" or "desktop") knows the code, bound to both certificates. */
-function pairProof(code, role, desktopFp, phoneFp) {
-    return crypto.createHmac('sha256', normCode(code)).update(`metro-pair-v1|${role}|${desktopFp}|${phoneFp}`).digest('hex');
+/** The key both proofs are made with: slow to work out, so codes can't be tried quickly. */
+function pairKey(code, desktopFp, phoneFp) {
+    return promisify(crypto.pbkdf2)(normCode(code), `metro-pair-v2|${desktopFp}|${phoneFp}`, PAIR_ROUNDS, 32, 'sha256');
+}
+
+/** HMAC proof that `role` ("phone" or "desktop") knows the code behind key, bound to both certificates. */
+function pairProof(key, role, desktopFp, phoneFp) {
+    return crypto.createHmac('sha256', key).update(`metro-pair-v2|${role}|${desktopFp}|${phoneFp}`).digest('hex');
 }
 
 /** Constant-time comparison of two 32-byte hex strings. */
@@ -213,11 +226,13 @@ class WirelessSync extends EventEmitter {
             requestCert: true,
             rejectUnauthorized: false, // phones' certificates are self-signed; handle() checks fingerprints
             minVersion: 'TLSv1.3',
+            handshakeTimeout: 10000,
         }, (req, res) => this.handle(req, res));
         server.headersTimeout = 15000;
         server.requestTimeout = 30000;
         server.keepAliveTimeout = 30000;
         server.maxConnections = 32;
+        server.on('connection', (sock) => { if (!isLocalPeer(sock.remoteAddress)) sock.destroy(); });
         server.on('secureConnection', (sock) => {
             this.sockets.add(sock);
             sock.once('close', () => this.sockets.delete(sock));
@@ -625,7 +640,7 @@ class WirelessSync extends EventEmitter {
         const phone = phoneFp ? this.store.data.phones.find((p) => p.fp === phoneFp) : null;
 
         if (pathname === '/v1/hello' && req.method === 'GET') {
-            return { app: 'metro-player', protocol: PROTOCOL, id: this.store.data.id, name: this.name, paired: Boolean(phone), pairing: Boolean(this.liveSession()) };
+            return { app: 'metro-player', protocol: PROTOCOL, pair: PAIR_VERSION, id: this.store.data.id, name: this.name, paired: Boolean(phone), pairing: Boolean(this.liveSession()) };
         }
         if (pathname === '/v1/pair' && req.method === 'POST') return this.pair(req, phoneFp);
 
@@ -651,13 +666,17 @@ class WirelessSync extends EventEmitter {
         if (!phoneFp) throw new HttpError(400, 'client-certificate-required');
         const body = await readJson(req);
         const s = this.liveSession();
-        if (!s) throw new HttpError(409, 'not-pairing');
+        if (!s || s.tries >= MAX_TRIES) throw new HttpError(409, 'not-pairing');
+        if (body.v !== PAIR_VERSION) throw new HttpError(426, 'update-needed');
+        // Counted before the slow hash, not after, so tries sent all at once can't get past the limit.
+        s.tries += 1;
         const { fp: desktopFp } = this.loadIdentity();
-        if (!sameHex(body.proof, pairProof(s.code, 'phone', desktopFp, phoneFp))) {
-            s.tries += 1;
-            if (s.tries >= MAX_TRIES) { this.session = null; this.emit('pairing', { state: 'locked' }); }
+        const key = await pairKey(s.code, desktopFp, phoneFp);
+        if (!sameHex(body.proof, pairProof(key, 'phone', desktopFp, phoneFp))) {
+            if (s.tries >= MAX_TRIES && this.session === s) { this.session = null; this.emit('pairing', { state: 'locked' }); }
             throw new HttpError(403, 'wrong-code');
         }
+        if (this.liveSession() !== s) throw new HttpError(409, 'not-pairing'); // used, closed or expired meanwhile
         const phones = this.store.data.phones;
         const name = cleanName(body.name) || 'Phone';
         const device = cleanDevice(body.device);
@@ -686,7 +705,7 @@ class WirelessSync extends EventEmitter {
         this.store.flush();
         this.emit('pairing', { state: 'paired', name: phone.name });
         this.emit('changed');
-        return { id: this.store.data.id, name: this.name, deviceId: phone.id, proof: pairProof(s.code, 'desktop', desktopFp, phoneFp) };
+        return { id: this.store.data.id, name: this.name, deviceId: phone.id, proof: pairProof(key, 'desktop', desktopFp, phoneFp) };
     }
 }
 
@@ -777,4 +796,4 @@ function readJson(req, max = MAX_BODY) {
     });
 }
 
-module.exports = { WirelessSync, mergeRepairs, pairProof, newCode, normCode, formatCode, sameHex, lanAddresses, CODE_ALPHABET, DEFAULT_PORT, PAIR_TTL_MS, MAX_TRIES };
+module.exports = { WirelessSync, mergeRepairs, pairKey, pairProof, newCode, normCode, formatCode, sameHex, lanAddresses, CODE_ALPHABET, DEFAULT_PORT, PAIR_TTL_MS, MAX_TRIES };

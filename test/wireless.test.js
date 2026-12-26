@@ -7,7 +7,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { makeSelfSigned, fingerprint } = require('../src/main/selfcert');
-const { WirelessSync, pairProof, newCode, normCode, formatCode, sameHex, lanAddresses, CODE_ALPHABET, MAX_TRIES, PAIR_TTL_MS } = require('../src/main/wireless');
+const { WirelessSync, pairKey, pairProof, newCode, normCode, formatCode, sameHex, lanAddresses, CODE_ALPHABET, MAX_TRIES, PAIR_TTL_MS } = require('../src/main/wireless');
+
+/** A side's proof for a code, as the phone works it out. */
+const proofOf = async (code, role, desktopFp, phoneFp) => pairProof(await pairKey(code, desktopFp, phoneFp), role, desktopFp, phoneFp);
 
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'metro-wireless-'));
 
@@ -78,14 +81,17 @@ test('pairing codes are 10 unambiguous characters, typed with or without the das
     assert.equal(normCode(' abcde-2345x '), 'ABCDE2345X');
 });
 
-test('proofs depend on the code, the role and both fingerprints', () => {
+test('proofs depend on the code, the role and both fingerprints', async () => {
     const d = 'a'.repeat(64), p = 'b'.repeat(64);
-    const base = pairProof('ABCDE12345', 'phone', d, p);
-    assert.equal(pairProof('abcde-12345', 'phone', d, p), base, 'typed form gives the same proof');
-    assert.notEqual(pairProof('ABCDE12346', 'phone', d, p), base);
-    assert.notEqual(pairProof('ABCDE12345', 'desktop', d, p), base);
-    assert.notEqual(pairProof('ABCDE12345', 'phone', 'c'.repeat(64), p), base);
-    assert.notEqual(pairProof('ABCDE12345', 'phone', d, 'c'.repeat(64)), base);
+    const base = await proofOf('ABCDE12345', 'phone', d, p);
+    assert.equal(await proofOf('abcde-12345', 'phone', d, p), base, 'typed form gives the same proof');
+    assert.notEqual(await proofOf('ABCDE12346', 'phone', d, p), base);
+    assert.notEqual(await proofOf('ABCDE12345', 'desktop', d, p), base);
+    assert.notEqual(await proofOf('ABCDE12345', 'phone', 'c'.repeat(64), p), base);
+    assert.notEqual(await proofOf('ABCDE12345', 'phone', d, 'c'.repeat(64)), base);
+    // The phone app's PairingTest has the same two values, so the two sides are known to agree.
+    assert.equal(base, '2add25cc5cbf453db1585759e69a7e530cd3b607778c6bd2d22dd60e8b1abaf5');
+    assert.equal(await proofOf('ABCDE12345', 'desktop', d, p), 'dbdc58cd9b439e9549c5c02657a5d18bc09ab51b659885d12cd9a0f4a435607f');
     assert.ok(sameHex(base, base.toUpperCase()));
     assert.ok(!sameHex(base, 'zz'));
     assert.ok(!sameHex(undefined, base));
@@ -114,13 +120,13 @@ test('a phone pairs with the code, then pings; strangers are refused', async (t)
     let r = await ph.request(port, 'GET', '/v1/hello');
     assert.equal(r.status, 200);
     assert.equal(r.serverFp, desktopFp, 'the phone sees the desktop’s certificate');
-    assert.deepEqual({ ...r.body, id: undefined }, { app: 'metro-player', protocol: 1, id: undefined, name: 'test-desktop', paired: false, pairing: false });
+    assert.deepEqual({ ...r.body, id: undefined }, { app: 'metro-player', protocol: 1, pair: 2, id: undefined, name: 'test-desktop', paired: false, pairing: false });
 
     r = await ph.request(port, 'GET', '/v1/ping');
     assert.equal(r.status, 401);
 
     // Not pairing yet.
-    r = await ph.request(port, 'POST', '/v1/pair', { name: 'Pixel', proof: '0'.repeat(64) });
+    r = await ph.request(port, 'POST', '/v1/pair', { v: 2, name: 'Pixel', proof: '0'.repeat(64) });
     assert.equal(r.status, 409);
 
     const events = [];
@@ -129,15 +135,15 @@ test('a phone pairs with the code, then pings; strangers are refused', async (t)
     assert.match(session.code, /^[0-9A-Z]{5}-[0-9A-Z]{5}$/);
 
     // No client certificate: can't pair.
-    r = await ph.request(port, 'POST', '/v1/pair', { name: 'Pixel', proof: '0'.repeat(64) }, { withCert: false });
+    r = await ph.request(port, 'POST', '/v1/pair', { v: 2, name: 'Pixel', proof: '0'.repeat(64) }, { withCert: false });
     assert.equal(r.status, 400);
     assert.equal(r.body.error, 'client-certificate-required');
 
-    const proof = pairProof(session.code, 'phone', r.serverFp, ph.fp);
-    r = await ph.request(port, 'POST', '/v1/pair', { name: 'Pixel\u0000 6', proof });
+    const proof = await proofOf(session.code, 'phone', r.serverFp, ph.fp);
+    r = await ph.request(port, 'POST', '/v1/pair', { v: 2, name: 'Pixel\u0000 6', proof });
     assert.equal(r.status, 200);
     assert.equal(r.body.name, 'test-desktop');
-    assert.equal(r.body.proof, pairProof(session.code, 'desktop', desktopFp, ph.fp), 'the desktop proves it knows the code too');
+    assert.equal(r.body.proof, await proofOf(session.code, 'desktop', desktopFp, ph.fp), 'the desktop proves it knows the code too');
     assert.deepEqual(events, [{ state: 'paired', name: 'Pixel 6' }]);
     assert.equal(w.info().pairing, false, 'a code works once');
     assert.equal(w.info().phones[0].name, 'Pixel 6');
@@ -174,7 +180,7 @@ test('a phone can unpair itself', async (t) => {
     const { w } = await desktop(t);
     const ph = phone();
     const session = w.openPairing();
-    let r = await ph.request(w.port, 'POST', '/v1/pair', { name: 'P', proof: pairProof(session.code, 'phone', w.loadIdentity().fp, ph.fp) });
+    let r = await ph.request(w.port, 'POST', '/v1/pair', { v: 2, name: 'P', proof: await proofOf(session.code, 'phone', w.loadIdentity().fp, ph.fp) });
     assert.equal(r.status, 200);
     r = await ph.request(w.port, 'POST', '/v1/unpair', {});
     assert.deepEqual([r.status, r.body], [200, { ok: true }]);
@@ -205,11 +211,11 @@ test('wrong codes count, and the code stops working after too many', async (t) =
     w.on('pairing', (e) => events.push(e));
     const session = w.openPairing();
     for (let i = 0; i < MAX_TRIES; i++) {
-        const r = await ph.request(w.port, 'POST', '/v1/pair', { name: 'x', proof: pairProof('WRONG00000', 'phone', w.loadIdentity().fp, ph.fp) });
+        const r = await ph.request(w.port, 'POST', '/v1/pair', { v: 2, name: 'x', proof: await proofOf('WRONG00000', 'phone', w.loadIdentity().fp, ph.fp) });
         assert.equal(r.status, 403);
     }
     assert.deepEqual(events, [{ state: 'locked' }]);
-    const r = await ph.request(w.port, 'POST', '/v1/pair', { name: 'x', proof: pairProof(session.code, 'phone', w.loadIdentity().fp, ph.fp) });
+    const r = await ph.request(w.port, 'POST', '/v1/pair', { v: 2, name: 'x', proof: await proofOf(session.code, 'phone', w.loadIdentity().fp, ph.fp) });
     assert.equal(r.status, 409, 'even the right code is refused once locked');
 });
 
@@ -218,8 +224,39 @@ test('a proof made for another desktop certificate is refused (someone in the mi
     const ph = phone();
     const session = w.openPairing();
     const otherFp = fingerprint(makeSelfSigned().cert);
-    const r = await ph.request(w.port, 'POST', '/v1/pair', { name: 'x', proof: pairProof(session.code, 'phone', otherFp, ph.fp) });
+    const r = await ph.request(w.port, 'POST', '/v1/pair', { v: 2, name: 'x', proof: await proofOf(session.code, 'phone', otherFp, ph.fp) });
     assert.equal(r.status, 403);
+});
+
+test('wrong codes sent all at once count too', async (t) => {
+    const { w } = await desktop(t);
+    const session = w.openPairing();
+    const phones = Array.from({ length: MAX_TRIES * 3 }, phone);
+    const wrong = await Promise.all(phones.map((ph) => ph.request(w.port, 'POST', '/v1/pair', { v: 2, name: 'x', proof: '0'.repeat(64) })));
+    assert.equal(wrong.filter((r) => r.status === 403).length, MAX_TRIES, 'no more than the limit are looked at');
+    const ph = phone();
+    const r = await ph.request(w.port, 'POST', '/v1/pair', { v: 2, name: 'x', proof: await proofOf(session.code, 'phone', w.loadIdentity().fp, ph.fp) });
+    assert.equal(r.status, 409);
+});
+
+test('a code pairs one phone, even when two send it at once', async (t) => {
+    const { w } = await desktop(t);
+    const session = w.openPairing();
+    const both = await Promise.all([phone(), phone()].map(async (ph) => ph.request(w.port, 'POST', '/v1/pair', { v: 2, name: ph.fp.slice(0, 8), proof: await proofOf(session.code, 'phone', w.loadIdentity().fp, ph.fp) })));
+    assert.deepEqual(both.map((r) => r.status).sort(), [200, 409]);
+    assert.equal(w.info().phones.length, 1);
+});
+
+test('a phone app from before the slow hash is told to update, and doesn’t use up a try', async (t) => {
+    const { w } = await desktop(t);
+    const session = w.openPairing();
+    const ph = phone();
+    for (let i = 0; i <= MAX_TRIES; i++) {
+        const r = await ph.request(w.port, 'POST', '/v1/pair', { name: 'x', proof: '0'.repeat(64) });
+        assert.deepEqual([r.status, r.body.error], [426, 'update-needed']);
+    }
+    const r = await ph.request(w.port, 'POST', '/v1/pair', { v: 2, name: 'x', proof: await proofOf(session.code, 'phone', w.loadIdentity().fp, ph.fp) });
+    assert.equal(r.status, 200);
 });
 
 test('codes expire', async (t) => {
@@ -228,7 +265,7 @@ test('codes expire', async (t) => {
     const ph = phone();
     const session = w.openPairing();
     now += PAIR_TTL_MS + 1;
-    const r = await ph.request(w.port, 'POST', '/v1/pair', { name: 'x', proof: pairProof(session.code, 'phone', w.loadIdentity().fp, ph.fp) });
+    const r = await ph.request(w.port, 'POST', '/v1/pair', { v: 2, name: 'x', proof: await proofOf(session.code, 'phone', w.loadIdentity().fp, ph.fp) });
     assert.equal(r.status, 409);
     assert.equal(w.info().pairing, false);
 });
@@ -237,7 +274,7 @@ test('oversized and malformed bodies are rejected', async (t) => {
     const { w } = await desktop(t);
     const ph = phone();
     w.openPairing();
-    let r = await ph.request(w.port, 'POST', '/v1/pair', { name: 'x'.repeat(5000), proof: '' });
+    let r = await ph.request(w.port, 'POST', '/v1/pair', { v: 2, name: 'x'.repeat(5000), proof: '' });
     assert.equal(r.status, 413);
     r = await ph.request(w.port, 'GET', '/nope');
     assert.equal(r.status, 401, 'unknown paths look the same as unpaired ones to strangers');
@@ -267,7 +304,7 @@ async function pairedWithMedia(t) {
     const { w } = await desktop(t, { media: (id) => media[id] || null });
     const ph = phone();
     const session = w.openPairing();
-    await ph.request(w.port, 'POST', '/v1/pair', { name: 'P', proof: pairProof(session.code, 'phone', w.loadIdentity().fp, ph.fp) });
+    await ph.request(w.port, 'POST', '/v1/pair', { v: 2, name: 'P', proof: await proofOf(session.code, 'phone', w.loadIdentity().fp, ph.fp) });
     const phoneId = w.info().phones[0].id;
     return { w, ph, phoneId, media };
 }
@@ -419,7 +456,7 @@ test('a phone that connects is asked what it has, and its list becomes what’s 
     const { w } = await desktop(t, { match: (files) => matchFiles(records, files) });
     const ph = phone();
     const session = w.openPairing();
-    await ph.request(w.port, 'POST', '/v1/pair', { name: 'P', proof: pairProof(session.code, 'phone', w.loadIdentity().fp, ph.fp) });
+    await ph.request(w.port, 'POST', '/v1/pair', { v: 2, name: 'P', proof: await proofOf(session.code, 'phone', w.loadIdentity().fp, ph.fp) });
     const phoneId = w.info().phones[0].id;
 
     const events = [];
@@ -464,7 +501,7 @@ test('a phone that pairs again with a new key takes over its old pairing', async
     const { w } = await desktop(t);
     const pairAs = async (ph, body) => {
         const s = w.openPairing();
-        return ph.request(w.port, 'POST', '/v1/pair', { ...body, proof: pairProof(s.code, 'phone', w.loadIdentity().fp, ph.fp) });
+        return ph.request(w.port, 'POST', '/v1/pair', { v: 2, ...body, proof: await proofOf(s.code, 'phone', w.loadIdentity().fp, ph.fp) });
     };
     const first = phone();
     await pairAs(first, { name: 'Pixel 7a', device: 'a1b2c3d4e5f60718' });

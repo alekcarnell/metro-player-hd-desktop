@@ -8,7 +8,7 @@ const https = require('https');
 const { Devices, matchFiles } = require('../src/main/devices');
 const { idFor } = require('../src/main/paths');
 const { makeSelfSigned, fingerprint } = require('../src/main/selfcert');
-const { WirelessSync, pairProof } = require('../src/main/wireless');
+const { WirelessSync, pairKey, pairProof } = require('../src/main/wireless');
 
 const rec = (id, file, title) => ({ id, kind: 'track', file, size: 5, title, artist: 'X', albumArtist: 'X', album: 'Y', duration: 100 });
 
@@ -83,7 +83,8 @@ test('deleting over Wi-Fi asks the phone, and believes only what it says went', 
         req.on('error', reject);
         req.end(JSON.stringify(body));
     });
-    await post('/v1/pair', { name: 'P', proof: pairProof(w.openPairing().code, 'phone', w.loadIdentity().fp, fingerprint(id.cert)) });
+    const fps = [w.loadIdentity().fp, fingerprint(id.cert)];
+    await post('/v1/pair', { v: 2, name: 'P', proof: pairProof(await pairKey(w.openPairing().code, ...fps), 'phone', ...fps) });
     const phoneId = w.info().phones[0].id;
     await assert.rejects(w.remove(phoneId, ['a']), /isn’t connected/);
 

@@ -9,7 +9,9 @@ const { idFor } = require('./paths');
 const { JsonStore } = require('./store');
 
 const MAX_FEED_BYTES = 15 * 1024 * 1024;
+const MAX_ART_BYTES = 8 * 1024 * 1024; // as Library.saveArt
 const MAX_EPISODES = 300;
+const MAX_TEXT = 20000; // characters of a title or description looked at
 const KEEP_NEW = 3; // a new subscription marks all but the latest three as played
 
 const arr = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
@@ -21,8 +23,8 @@ function text(v) {
 }
 
 function stripHtml(v) {
-    return text(v)
-        .replace(/<[^>]*>/g, ' ')
+    return text(v).slice(0, MAX_TEXT)
+        .replace(/<[^<>]*>/g, ' ') // stops at the next "<": running on to the end from each one took hours on a hostile feed
         .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
         .replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
         .replace(/\s+/g, ' ')
@@ -46,6 +48,19 @@ function httpUrl(s) {
     } catch { return null; }
 }
 
+/** A reply's bytes, or null once there are more than max, however long it claims to be. */
+async function readCapped(res, max) {
+    if (Number(res.headers.get('content-length')) > max) { await res.body?.cancel(); return null; }
+    const chunks = [];
+    let size = 0;
+    for await (const c of res.body || []) {
+        size += c.length;
+        if (size > max) return null; // leaving the loop cancels the download
+        chunks.push(c);
+    }
+    return Buffer.concat(chunks);
+}
+
 function parseFeed(xml) {
     const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@', textNodeName: '#text', htmlEntities: true });
     let doc;
@@ -59,7 +74,7 @@ function parseFeed(xml) {
         if (!url) return null;
         return {
             id: idFor(text(it.guid) || url),
-            title: stripHtml(it.title) || 'Untitled episode',
+            title: stripHtml(it.title).slice(0, 500) || 'Untitled episode',
             date: Date.parse(text(it.pubDate)) || null,
             duration: parseDuration(it['itunes:duration']),
             url,
@@ -68,8 +83,8 @@ function parseFeed(xml) {
         };
     }).filter(Boolean).slice(0, MAX_EPISODES);
     return {
-        title: stripHtml(channel.title) || 'Untitled podcast',
-        author: stripHtml(channel['itunes:author'] || channel.author || ''),
+        title: stripHtml(channel.title).slice(0, 500) || 'Untitled podcast',
+        author: stripHtml(channel['itunes:author'] || channel.author || '').slice(0, 500),
         description: stripHtml(channel['itunes:summary'] || channel.description).slice(0, 800),
         image,
         episodes,
@@ -77,6 +92,7 @@ function parseFeed(xml) {
 }
 
 class Podcasts extends EventEmitter {
+    /** fetch(url, options, from): from is the feed the address came out of, which decides where it may go (see main.js). */
     constructor({ file, fetch, saveArt }) {
         super();
         this.store = new JsonStore(file, { feeds: [] });
@@ -93,24 +109,23 @@ class Podcasts extends EventEmitter {
         if (!href) throw new Error('Feed addresses start with http:// or https://.');
         let res;
         try {
-            res = await this.fetch(href, { signal: AbortSignal.timeout(20000) });
+            res = await this.fetch(href, { signal: AbortSignal.timeout(20000) }, href);
         } catch {
             throw new Error('The feed didn’t load. Check your internet connection and the address, then try again.');
         }
         if (!res.ok) throw new Error(`The feed didn’t load (HTTP ${res.status}). Check the address and try again.`);
-        if (Number(res.headers.get('content-length')) > MAX_FEED_BYTES) throw new Error('That feed is too large to read.');
-        const xml = await res.text();
-        if (xml.length > MAX_FEED_BYTES) throw new Error('That feed is too large to read.');
-        return parseFeed(xml);
+        const bytes = await readCapped(res, MAX_FEED_BYTES);
+        if (!bytes) throw new Error('That feed is too large to read.');
+        return parseFeed(new TextDecoder().decode(bytes));
     }
 
-    async fetchArt(url) {
+    async fetchArt(url, feedUrl) {
         const href = httpUrl(url);
         if (!href) return null;
         try {
-            const res = await this.fetch(href, { signal: AbortSignal.timeout(20000) });
+            const res = await this.fetch(href, { signal: AbortSignal.timeout(20000) }, feedUrl);
             if (!res.ok) return null;
-            return await this.saveArt(Buffer.from(await res.arrayBuffer()), res.headers.get('content-type'));
+            return await this.saveArt(await readCapped(res, MAX_ART_BYTES), res.headers.get('content-type'));
         } catch { return null; }
     }
 
@@ -122,7 +137,7 @@ class Podcasts extends EventEmitter {
         const f = await this.fetchFeed(href);
         const feed = {
             id, url: href, title: f.title, author: f.author, description: f.description,
-            art: await this.fetchArt(f.image), added: Date.now(), checked: Date.now(),
+            art: await this.fetchArt(f.image, href), added: Date.now(), checked: Date.now(),
             episodes: f.episodes.map((e, i) => ({ ...e, played: i >= KEEP_NEW })),
         };
         this.store.data.feeds.push(feed);
@@ -140,7 +155,7 @@ class Podcasts extends EventEmitter {
                 const known = new Map(feed.episodes.map((e) => [e.id, e]));
                 feed.episodes = f.episodes.map((e) => ({ ...e, played: known.get(e.id)?.played ?? false }));
                 Object.assign(feed, { title: f.title, author: f.author, description: f.description, checked: Date.now() });
-                if (!feed.art && f.image) feed.art = await this.fetchArt(f.image);
+                if (!feed.art && f.image) feed.art = await this.fetchArt(f.image, feed.url);
             } catch (err) {
                 errors.push(`${feed.title}: ${err.message}`);
             }

@@ -97,6 +97,7 @@ src/main/       main process
   podcasts.js     RSS feeds
   devices.js      sync targets
   paths.js        path, range and file-type helpers
+  netguard.js     which network addresses are private
   store.js        JSON files in userData
 src/preload/    the window.metro bridge
 src/renderer/   index.html, css/app.css, js/*.js (ES modules; stats.js is the social page,
@@ -115,7 +116,14 @@ The renderer runs sandboxed with context isolation and a strict CSP. It
 reaches files only as `media://lib/<kind>/<id>`, and the main process serves
 only ids already in the library index, so a page can't ask for arbitrary
 paths. Podcast audio is proxied by the main process; the renderer makes no
-network requests.
+network requests, and the main process takes calls from the app's own page only.
+
+A podcast feed from the internet can't send requests to this computer or the
+home network (`src/main/netguard.js`); a feed that is on the home network can.
+Feeds and artwork are cut off at a size limit. Wireless sync answers devices on
+this computer's own networks only; how pairing works is at the top of
+`src/main/wireless.js`. Packaged builds turn off Electron's ways of running other
+code as the app (`electronFuses` in `electron-builder.yml`).
 
 ## Not done yet
 

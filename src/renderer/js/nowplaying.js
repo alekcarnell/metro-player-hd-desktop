@@ -166,5 +166,5 @@ export function renderMix() {
     const lines = nodes.map((n) => `<line x1="${cx}" y1="${cy}" x2="${n.x.toFixed(1)}" y2="${n.y.toFixed(1)}"/>`).join('');
     box.innerHTML = `<svg class="lines" viewBox="0 0 ${W} ${H}" aria-hidden="true">${lines}</svg>`
         + nodes.map((n, i) => `<div class="mx" style="left:${n.x}px;top:${n.y}px;--dx:${(cx - n.x).toFixed(0)}px;--dy:${(cy - n.y).toFixed(0)}px;animation-delay:${i * 35}ms">${n.html}</div>`).join('')
-        + `<div class="mx center" style="left:${cx}px;top:${cy}px"><button data-play="artist:${esc(f.id)}" aria-label="Play ${esc(f.name)}" title="Play ${esc(f.name)}"><img src="${esc(artFor(f))}" alt="" width="${csz}" height="${csz}"></button><span class="l">${esc(f.name)}<small>${[f.genre, plural(f.songCount, 'song')].filter(Boolean).join('  ·  ')}</small></span></div>`;
+        + `<div class="mx center" style="left:${cx}px;top:${cy}px"><button data-play="artist:${esc(f.id)}" aria-label="Play ${esc(f.name)}" title="Play ${esc(f.name)}"><img src="${esc(artFor(f))}" alt="" width="${csz}" height="${csz}"></button><span class="l">${esc(f.name)}<small>${[esc(f.genre), plural(f.songCount, 'song')].filter(Boolean).join('  ·  ')}</small></span></div>`;
 }
