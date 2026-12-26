@@ -5,13 +5,35 @@ directories:
 files:
   - src/**
   - package.json
+  - build/icon.png
+extraResources:
+  - LICENSE
+# No version in the file names, so the website can link to releases/latest/download/<name>.
 linux:
+  icon: build/icons
   target:
     - AppImage
     - deb
+    - rpm
   category: AudioVideo
+  syncDesktopName: true
   synopsis: A desktop player for your music, videos, pictures and podcasts
+  maintainer: Alek Carnell <176405952+alekcarnell@users.noreply.github.com>
+  vendor: Alek Carnell
+appImage:
+  artifactName: Metro-Player-HD-linux-x86_64.AppImage
+# These lists replace electron-builder's own, which leave out libgbm and ALSA: without them the app can't start.
+deb:
+  depends: [libgtk-3-0, libnotify4, libnss3, libxss1, libxtst6, xdg-utils, libatspi2.0-0, libuuid1, libsecret-1-0, libgbm1, libasound2]
+  artifactName: Metro-Player-HD-debian-amd64.deb
+rpm:
+  depends: [gtk3, libnotify, nss, libXScrnSaver, libXtst, xdg-utils, at-spi2-core, libuuid, libsecret, mesa-libgbm, alsa-lib]
+  artifactName: Metro-Player-HD-fedora-x86_64.rpm
+  # Every Electron app has the same build ids, so owning their links would clash with other packages.
+  fpm: ["--rpm-rpmbuild-define=_build_id_links none"]
 win:
   target: nsis
+nsis:
+  artifactName: Metro-Player-HD-windows-x64-setup.exe
 mac:
   category: public.app-category.music

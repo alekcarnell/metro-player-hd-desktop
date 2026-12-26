@@ -4,15 +4,18 @@
   "version": "0.1.0",
   "description": "A desktop player for your own music, videos, pictures and podcasts, built as a tribute to the Zune software.",
   "main": "src/main/main.js",
+  "desktopName": "metro-player.desktop",
   "private": true,
-  "author": "alekcarnell",
+  "author": "Alek Carnell",
+  "homepage": "https://github.com/alekcarnell/metro-player-hd-desktop",
   "license": "GPL-3.0-or-later",
   "scripts": {
     "start": "electron .",
     "test": "node --test test/*.test.js test/*.test.mjs",
     "smoke": "electron scripts/smoke.js",
     "pack": "electron-builder --dir",
-    "dist:linux": "electron-builder --linux"
+    "dist:linux": "electron-builder --linux --x64 --publish never",
+    "dist:win": "electron-builder --win --x64 --publish never"
   },
   "dependencies": {
     "@fontsource/open-sans": "5.3.0",

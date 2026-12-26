@@ -28,6 +28,17 @@ The smoke test plays a song, syncs an album to a temporary "player" folder,
 walks every view, saves a screenshot of each to `$METRO_SHOTS` (default
 `<tmp>/metro-shots`) and fails on any renderer error.
 
+## Build
+
+```sh
+npm run dist:linux   # AppImage, .deb and .rpm (needs rpmbuild)
+npm run dist:win     # Windows installer
+```
+
+The packages land in `dist/`. Their names carry no version, because the website links to
+`releases/latest/download/<name>`: keep the names when attaching them to a GitHub release.
+The icon is drawn in `build/icon.svg`; the PNGs beside it are rendered from it.
+
 ## What it does
 
 - **Collection:** artists, albums and songs from tags (music-metadata), falling
@@ -108,7 +119,6 @@ network requests.
 
 ## Not done yet
 
-- App icon (`build/icon.png` is used when present).
 - Editing tags, deleting files from the collection.
 - Downloading podcast episodes for offline listening.
 
