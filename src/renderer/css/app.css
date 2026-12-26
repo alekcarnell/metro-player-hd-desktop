@@ -685,7 +685,9 @@ button.pl-c:hover,.pl-c.on{color:var(--accent)}
 /* Players and phones are 17x35 (19x37 while syncing), so the box is 19x37 trimmed back by 1px. */
 .drop[data-kind] .zi{width:19px;height:37px;margin:0 -1px -1px}
 /* The disc is 45x49 with its 34px disc at (6,7); the margins trim the box to the disc. */
-.drop[data-drop="disc"] .zi,.drop[data-drop="playlist"] .zi{width:45px;height:49px;margin:0 -5px -8px -6px}
+.drop[data-drop="disc"] .zi{width:45px;height:49px;margin:0 -5px -8px -6px}
+/* The playlist's 26px page is at (10,7) in the same size of picture. */
+.drop[data-drop="playlist"] .zi{width:45px;height:49px;margin:0 -9px -8px -10px}
 .drop{--z:var(--z-default)}
 .drop:hover{--z:var(--z-hover)}
 .drop:active{--z:var(--z-click)}
