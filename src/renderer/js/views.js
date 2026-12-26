@@ -620,8 +620,8 @@ function softwarePane(k) {
         return `<section>${label('Startup view')}<p class="zs-body">Show this page when Metro Player opens:</p>
         <div class="zs-radios">${views.map(([x, l]) => `<label class="check"><input type="radio" name="startView" value="${x}"${start === x ? ' checked' : ''}> ${l}</label>`).join('')}</div></section>
         <section>${label('Warning messages')}<div class="acts"><button class="btn" data-act="resetwarnings"${s.hiddenWarnings?.length ? '' : ' disabled'}>RESET WARNING MESSAGES</button></div></section>
-        <section>${label('Software updates')}<p class="zs-body">Version ${esc(store.version || '')}</p>
-        <div class="acts"><button class="btn" data-act="checkupdates" disabled>CHECK FOR UPDATES</button></div></section>
+        <section>${label('Software updates')}<p class="zs-body" id="updText"></p>
+        <div class="acts"><button class="btn" id="updBtn"></button></div></section>
         <section>${label('Sounds')}${check('optSounds', 'playSounds', 'Play sounds')}</section>
         <section>${label('Mini player')}${check('optOnTop', 'miniOnTop', 'Always on top')}</section>
         <section>${label('Smart DJ')}${check('optDj', 'djRelated', 'Include related artists')}</section>`;
@@ -654,6 +654,29 @@ function librariesSection() {
     ${confirm}</section>`;
 }
 
+// What the update button says and does in each state (src/main/updates.js).
+const UPDATE_STEPS = {
+    idle: () => ['CHECK FOR UPDATES', 'updatecheck'],
+    none: () => ['CHECK FOR UPDATES', 'updatecheck'],
+    checking: () => ['CHECKING…'],
+    available: (u) => [`INSTALL ${u.version}`, 'updateget'],
+    downloading: (u) => [`DOWNLOADING… ${u.percent}%`],
+    ready: () => ['RESTART TO UPDATE', 'updaterestart'],
+    installing: () => ['INSTALLING…'],
+};
+
+/** Fills the software updates section, if it's on screen, from store.update. */
+export function fillUpdate() {
+    const btn = document.getElementById('updBtn');
+    if (!btn) return;
+    const u = store.update || { state: 'idle' };
+    const [text, act] = UPDATE_STEPS[u.state](u);
+    $('#updText').textContent = `Version ${store.version || ''}${u.state === 'none' ? '  ·  Up to date' : ''}`;
+    btn.textContent = text;
+    btn.dataset.act = act || '';
+    btn.disabled = !u.supported || !act;
+}
+
 function devicePane(k) {
     if (k === 'wireless') {
         return `<section>${label('Wireless sync')}<label class="check"><input type="checkbox" id="optWireless"> Sync over WiFi</label>
@@ -672,6 +695,7 @@ function viewSettings(v) {
     <nav class="zs-menu" aria-label="Settings">${panes.map(([k, l]) => `<button class="${S.spane === k ? 'on' : ''}" data-spane="${k}"${S.spane === k ? ' aria-current="true"' : ''}>${l}</button>`).join('')}</nav>
     <div class="zs-pane spane">${sub === 'device' ? devicePane(S.spane) : softwarePane(S.spane)}</div>
     <div class="zs-foot"><button class="btn" data-act="settingsok">OK</button><button class="btn" data-act="settingscancel">CANCEL</button></div></div>`;
+    fillUpdate();
     if (S.spane === 'display') document.dispatchEvent(new Event('artpreviews'));
     if (sub === 'device') {
         if (S.spane === 'sync') fillDeviceRows();

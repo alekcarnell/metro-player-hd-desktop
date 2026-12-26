@@ -15,6 +15,11 @@ electronFuses:
   enableEmbeddedAsarIntegrityValidation: true
   onlyLoadAppFromAsar: true
   grantFileProtocolExtraPrivileges: false
+# Where the app looks for updates (src/main/updates.js).
+publish:
+  provider: github
+  owner: alekcarnell
+  repo: metro-player-hd-desktop
 extraResources:
   - LICENSE
 # No version in the file names, so the website can link to releases/latest/download/<name>.
@@ -41,7 +46,7 @@ rpm:
   depends: [gtk3, libnotify, nss, libXScrnSaver, libXtst, xdg-utils, at-spi2-core, libuuid, libsecret, mesa-libgbm, alsa-lib]
   artifactName: Metro-Player-HD-fedora-x86_64.rpm
   # Every Electron app has the same build ids, so owning their links would clash with other packages.
-  fpm: ["--rpm-rpmbuild-define=_build_id_links none"]
+  fpm: ["--rpm-rpmbuild-define=_build_id_links none", "--rpm-posttrans=build/linux/rpm-posttrans.sh"]
 win:
   target: nsis
 nsis:

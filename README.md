@@ -37,6 +37,9 @@ npm run dist:win     # Windows installer
 
 The packages land in `dist/`. Their names carry no version, because the website links to
 `releases/latest/download/<name>`: keep the names when attaching them to a GitHub release.
+Attach `latest.yml` and `latest-linux.yml` too: the app reads them to find updates. Build all
+the packages from one commit with the two commands above, so the checksums in them match, and
+don't replace a file after publishing.
 The icon is drawn in `build/icon.svg`; the PNGs beside it are rendered from it.
 
 ## What it does
@@ -87,6 +90,9 @@ The icon is drawn in `build/icon.svg`; the PNGs beside it are rendered from it.
   music rather than the volume). It fades in only while music plays, and is
   off during videos and with reduced motion on.
 - **Compact mode:** shrinks the window to a small player.
+- **Updates:** settings, general checks this repository's releases, downloads a newer version and
+  restarts into it (`src/main/updates.js`). Nothing is checked until the button is pressed.
+  The .deb and .rpm ask for the password.
 
 ## Layout
 
@@ -98,6 +104,7 @@ src/main/       main process
   devices.js      sync targets
   paths.js        path, range and file-type helpers
   netguard.js     which network addresses are private
+  updates.js      checking for, downloading and installing updates
   store.js        JSON files in userData
 src/preload/    the window.metro bridge
 src/renderer/   index.html, css/app.css, js/*.js (ES modules; stats.js is the social page,
@@ -124,6 +131,9 @@ Feeds and artwork are cut off at a size limit. Wireless sync answers devices on
 this computer's own networks only; how pairing works is at the top of
 `src/main/wireless.js`. Packaged builds turn off Electron's ways of running other
 code as the app (`electronFuses` in `electron-builder.yml`).
+
+Updates come from GitHub over HTTPS and must match the SHA-512 in the release's `latest*.yml`.
+The packages aren't signed, so what vouches for an update is the GitHub account that published it.
 
 ## Not done yet
 

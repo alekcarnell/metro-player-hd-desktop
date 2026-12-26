@@ -4,7 +4,7 @@
 
 const { contextBridge, ipcRenderer } = require('electron');
 
-const EVENTS = new Set(['app:error', 'library:changed', 'library:progress', 'podcasts:changed', 'device:progress', 'device:scan', 'device:synced', 'device:asking', 'win:state', 'win:compact', 'wireless:changed', 'wireless:pairing', 'wireless:progress']);
+const EVENTS = new Set(['app:error', 'library:changed', 'library:progress', 'podcasts:changed', 'device:progress', 'device:scan', 'device:synced', 'device:asking', 'win:state', 'win:compact', 'wireless:changed', 'wireless:pairing', 'wireless:progress', 'update:changed']);
 const call = (ch) => (...args) => ipcRenderer.invoke(ch, ...args);
 
 contextBridge.exposeInMainWorld('metro', {
@@ -17,6 +17,10 @@ contextBridge.exposeInMainWorld('metro', {
     removeLibraryFolder: call('libraries:remove'),
     setLibrariesSeparate: call('libraries:separate'),
     version: call('app:version'),
+    updateInfo: call('update:info'),
+    checkForUpdate: call('update:check'),
+    downloadUpdate: call('update:download'),
+    restartToUpdate: call('update:restart'),
     videoInfo: call('video:info'),
     subscribe: call('podcast:subscribe'),
     refreshPodcasts: call('podcast:refresh'),

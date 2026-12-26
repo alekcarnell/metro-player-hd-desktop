@@ -7,7 +7,7 @@ import { quickplayClick, quickplayKey } from './quickplay.js';
 import { ZI, EQ_FRAMES, eqBars, volumeLabel } from './transport.js';
 import * as player from './player.js';
 import { P, cur } from './player.js';
-import { LISTS, ACCENTS, renderView, markPlaying, markChapter, heart, onDevice, fillAlbums, fillSongs, fillGenres, fillPlaylist, sortPlaylist, inSongOrder, fillDeviceRows, fillWireless, scanInfo, setSongWidth, setPlaylistsWidth, accentId, paintDevPic, refreshView, shownRef } from './views.js';
+import { LISTS, ACCENTS, renderView, markPlaying, markChapter, heart, onDevice, fillAlbums, fillSongs, fillGenres, fillPlaylist, sortPlaylist, inSongOrder, fillDeviceRows, fillWireless, fillUpdate, scanInfo, setSongWidth, setPlaylistsWidth, accentId, paintDevPic, refreshView, shownRef } from './views.js';
 import { updateNP, renderMix, buildMosaic } from './nowplaying.js';
 import { startAurora } from './aurora.js';
 import { codeKey, keptPointer, readKept, writeKept } from './libcache.js';
@@ -1177,6 +1177,9 @@ async function act(a, el = null) {
     case 'alignyes': S.aligning = false; setLibraries(await metro.setLibrariesSeparate(false)); return renderView();
     case 'resetwarnings': await saveSettings({ hiddenWarnings: [] }); return renderView();
     case 'bookplay': return playBook(get(S.book));
+    case 'updatecheck': return metro.checkForUpdate();
+    case 'updateget': return metro.downloadUpdate();
+    case 'updaterestart': return metro.restartToUpdate();
     case 'rescan': S.scanning = true; status('updating collection…', { hold: 0 }); return metro.rescan();
     case 'slideshow': return openLightbox(0, true);
     case 'lbplay': return toggleSlideshow();
@@ -1672,6 +1675,11 @@ function showError(text) {
     status(clean, { hold: 12000 });
 }
 metro.on('app:error', showError);
+metro.on('update:changed', (u) => {
+    store.update = u;
+    fillUpdate();
+    if (u.state === 'ready') status('Update ready');
+});
 addEventListener('error', (e) => { console.error(e.error || e.message); showError(`Something went wrong: ${e.message}`); });
 addEventListener('unhandledrejection', (e) => {
     console.error(e.reason);
@@ -1721,6 +1729,7 @@ async function boot() {
     player.restore(store.session, get);
 
     store.version = await metro.version().catch(() => '');
+    store.update = await metro.updateInfo().catch(() => null);
     const start = store.settings.startView;
     if (start === 'quickplay' || start === 'social') Object.assign(S, { pivot: start, sub: '' });
     applyAccent();

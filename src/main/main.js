@@ -15,6 +15,7 @@ const { WirelessSync } = require('./wireless');
 const { safeJoin, mimeFor, parseRange } = require('./paths');
 const { cleanPlaylists, buildM3u8 } = require('./playlists');
 const { isPrivateHost } = require('./netguard');
+const { Updates } = require('./updates');
 
 if (process.env.METRO_USER_DATA) app.setPath('userData', process.env.METRO_USER_DATA);
 
@@ -49,7 +50,7 @@ protocol.registerSchemesAsPrivileged([
 ]);
 Menu.setApplicationMenu(null);
 
-let state, library, podcasts, devices, wireless, win;
+let state, library, podcasts, devices, wireless, updates, win;
 let afterBoot = () => {}; // set at start-up: starts the library's first check once the window has booted
 const STARTUP_SCAN_AFTER_BOOT_MS = 2000;
 const STARTUP_SCAN_LATEST_MS = 10000;
@@ -500,6 +501,10 @@ function registerIpc() {
         return lib;
     });
     handle('app:version', () => require('../../package.json').version);
+    handle('update:info', () => updates.info());
+    handle('update:check', () => updates.check());
+    handle('update:download', () => updates.download());
+    handle('update:restart', () => updates.restart());
 
     handle('video:info', (_e, id, info) => {
         const prefix = 'data:image/jpeg;base64,';
@@ -705,6 +710,10 @@ if (!app.requestSingleInstanceLock()) {
         library.on('problem', (text) => send('app:error', text));
         podcasts.on('changed', () => send('podcasts:changed', podcasts.list()));
 
+        updates = new Updates({ app });
+        updates.on('changed', (u) => send('update:changed', u));
+        updates.on('problem', (text, err) => { console.error(`[updates] ${text}:`, err); send('app:error', text); });
+
         applyTheme();
         registerProtocols();
         registerIpc();
@@ -734,5 +743,6 @@ if (!app.requestSingleInstanceLock()) {
         wireless?.flush();
         wireless?.stop();
     });
+    app.on('will-quit', () => updates?.finish());
 }
 
