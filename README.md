@@ -63,9 +63,10 @@ The icon is drawn in `build/icon.svg`; the PNGs beside it are rendered from it.
 - **Sync:** point "my player" or "my phone" at any folder (USB drive, SD card,
   a phone mounted as storage) and drag music onto the icon to copy it into
   `Music/Artist/Album`. Pictures (or a whole picture folder) go into
-  `Pictures/<folder>`, or into the phone app's `Pictures/Metro Player` when
-  it's there. Audiobooks go into `Audiobooks/<folder>` the same way, or into the
-  phone app's `Audiobooks/Metro Player`. The disc icon builds a burn list that saves as an M3U
+  `Pictures/<folder>`, audiobooks into `Audiobooks/<folder>` and videos into
+  `Videos`. On an Android phone these are the phone's own `Pictures`,
+  `Audiobooks` and `Movies` folders, also when you point at its `Music` folder.
+  The disc icon builds a burn list that saves as an M3U
   playlist; the app doesn't burn discs itself.
   The device page's music shows the collection's artists, albums, songs and
   playlists that are on the device, and deletes songs from it (right-click or

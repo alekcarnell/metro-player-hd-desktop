@@ -139,7 +139,7 @@ test('destFor lays files out as Music/Artist/Album', () => {
     assert.equal(destFor(videos, { kind: 'track', albumArtist: 'X', album: 'Y' }, '/m/a.mp3'), path.join(videos, 'Music', 'X', 'Y', 'a.mp3'));
 });
 
-test('Devices sync copies pictures, into the phone app’s pictures folder when there is one', async () => {
+test('Devices sync copies pictures, into a phone’s own Pictures folder', async () => {
     const fs = require('fs');
     const os = require('os');
     const { Devices } = require('../src/main/devices');
@@ -176,17 +176,85 @@ test('Devices sync copies pictures, into the phone app’s pictures folder when 
     };
     // A plain player.
     await check(start(path.join(tmp, 'player')), path.join(tmp, 'player', 'Pictures'));
-    // The whole phone, and just its Music folder, with the phone app's folder there.
+    // The whole phone, and just its Music folder.
     for (const [name, dir] of [['phone1', ''], ['phone2', 'Music']]) {
-        const home = path.join(tmp, name, 'Pictures', 'Metro Player');
-        fs.mkdirSync(home, { recursive: true });
+        const home = path.join(tmp, name, 'Pictures');
+        fs.mkdirSync(path.join(tmp, name, 'Android'), { recursive: true });
         await check(start(path.join(tmp, name, dir)), home);
         assert.ok(!fs.existsSync(path.join(tmp, name, 'Music', 'Pictures')));
     }
     fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-test('Devices sync copies audiobooks with their folders, into the phone app’s audiobooks folder when there is one', async () => {
+test('Devices sync copies videos into a phone’s Movies folder', async () => {
+    const fs = require('fs');
+    const os = require('os');
+    const { Devices } = require('../src/main/devices');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'metro-vids-'));
+    const src = path.join(tmp, 'src', 'clip.mp4');
+    fs.mkdirSync(path.dirname(src));
+    fs.writeFileSync(src, 'video');
+    const rec = { id: 'v', kind: 'video', title: 'clip', size: 5 }; // as the library has it: no file name
+    const library = {
+        scanning: null, snapshot: () => ({ tracks: [], videos: [rec], pictures: [] }),
+        recordFor: (id) => (id === 'v' ? rec : null), pathFor: (id, kind) => (id === 'v' && kind === 'video' ? src : null),
+    };
+    for (const [name, dir, home, old] of [
+        ['player', '', 'Videos'],
+        ['phone1', '', 'Movies', 'Videos'],
+        ['phone2', 'Music', 'Movies', 'Music/Videos'],
+        ['phone3', 'Movies', 'Movies'],
+    ]) {
+        const phone = path.join(tmp, name), root = path.join(phone, dir), dest = path.join(phone, home, 'clip.mp4');
+        fs.mkdirSync(root, { recursive: true });
+        if (name !== 'player') fs.mkdirSync(path.join(phone, 'Android'));
+        if (old) { fs.mkdirSync(path.join(phone, old)); fs.writeFileSync(path.join(phone, old, 'clip.mp4'), 'video'); }
+        const devices = new Devices({ state: { data: { devices: {} }, save() {} }, library, readTags: async () => null });
+        devices.set('phone', root);
+        await devices.scan('phone');
+        assert.equal((await devices.sync('phone', ['v'])).copied, 1, name);
+        assert.ok(fs.existsSync(dest), name);
+        assert.equal((await devices.sync('phone', ['v'])).skipped, 1, name);
+        for (const full of [false, true]) {
+            await devices.scan('phone', () => {}, { full });
+            assert.deepEqual(devices.syncedMap().phone, ['v'], `${name}: still known after a check`);
+            assert.equal((await devices.sync('phone', ['v'])).skipped, 1, name);
+        }
+        fs.unlinkSync(dest);
+        if (old) fs.unlinkSync(path.join(phone, old, 'clip.mp4'));
+        await devices.scan('phone', () => {}, { full: false });
+        assert.deepEqual(devices.syncedMap().phone, [], `${name}: deleted on the device`);
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('what 0.1.3 put in a phone’s Metro Player folders is still found, and not copied again', async () => {
+    const fs = require('fs');
+    const os = require('os');
+    const { Devices } = require('../src/main/devices');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'metro-oldpics-'));
+    const src = path.join(tmp, 'a.jpg');
+    fs.writeFileSync(src, 'aaaa');
+    const rec = { id: 'a', kind: 'picture', name: 'a.jpg', folder: 'Trips', size: 4 };
+    const library = { scanning: null, snapshot: () => ({ pictures: [rec] }), recordFor: () => rec, pathFor: (id, kind) => (kind === 'picture' ? src : null) };
+    const old = path.join(tmp, 'phone', 'Pictures', 'Metro Player', 'Trips');
+    fs.mkdirSync(old, { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'phone', 'Android'));
+    fs.mkdirSync(path.join(tmp, 'phone', 'Music'));
+    fs.writeFileSync(path.join(old, 'a.jpg'), 'aaaa');
+    const devices = new Devices({ state: { data: { devices: {} }, save() {} }, library, readTags: async () => null });
+    devices.set('phone', path.join(tmp, 'phone', 'Music'));
+    const rel = path.join('..', 'Pictures', 'Metro Player', 'Trips', 'a.jpg');
+    Object.assign(devices.index('phone').data, { pics: { [rel]: { size: 4, mtime: 1, id: 'a' } }, picDirs: { '.': { v: 2, mtime: 1, subdirs: [], files: [] } } });
+    await devices.scan('phone', () => {}, { full: false });
+    assert.deepEqual(devices.syncedMap().phone, ['a']);
+    assert.equal(devices.index('phone').data.picDirs, undefined);
+    assert.equal((await devices.sync('phone', ['a'])).skipped, 1);
+    assert.deepEqual(fs.readdirSync(path.join(tmp, 'phone', 'Pictures')), ['Metro Player']);
+    fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('Devices sync copies audiobooks with their folders, into a phone’s own Audiobooks folder', async () => {
     const fs = require('fs');
     const os = require('os');
     const { Devices } = require('../src/main/devices');
@@ -248,8 +316,8 @@ test('Devices sync copies audiobooks with their folders, into the phone app’s 
     };
     await check(start(path.join(tmp, 'player')), path.join(tmp, 'player', 'Audiobooks'));
     for (const [name, dir] of [['phone1', ''], ['phone2', 'Music']]) {
-        const home = path.join(tmp, name, 'Audiobooks', 'Metro Player');
-        fs.mkdirSync(home, { recursive: true });
+        const home = path.join(tmp, name, 'Audiobooks');
+        fs.mkdirSync(path.join(tmp, name, 'Android'), { recursive: true });
         await check(start(path.join(tmp, name, dir)), home);
         assert.ok(!fs.existsSync(path.join(tmp, name, 'Music', 'Audiobooks')));
     }

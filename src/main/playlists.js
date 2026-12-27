@@ -15,7 +15,7 @@
 // library/Playlists.kt).
 //
 // Over USB the file goes in Music/Playlists/ on the device. Over Wi-Fi the phone is sent the
-// list and writes the file itself, in Music/Metro Player/Playlists/.
+// list and writes the file itself, in the same folder.
 
 const path = require('path');
 const { safeName } = require('./paths');

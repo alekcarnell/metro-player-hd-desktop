@@ -1,7 +1,7 @@
 {
   "name": "metro-player",
   "productName": "Metro Player",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "A desktop player for your own music, videos, pictures and podcasts, built as a tribute to the Zune software.",
   "main": "src/main/main.js",
   "desktopName": "metro-player.desktop",
