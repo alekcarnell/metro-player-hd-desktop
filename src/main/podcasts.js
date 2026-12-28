@@ -1,8 +1,11 @@
 'use strict';
 // Podcast subscriptions: RSS feeds fetched in the main process, stored in
 // <userData>/podcasts.json. Episodes stream through media://lib/episode/…
-// (see main.js), so the renderer never talks to the network itself.
+// (see main.js), so the renderer never talks to the network itself. Episodes can
+// also be saved as files (downloads.js); which ones have been is kept here.
 
+const fs = require('fs');
+const path = require('path');
 const EventEmitter = require('events');
 const { XMLParser } = require('fast-xml-parser');
 const { idFor } = require('./paths');
@@ -13,6 +16,8 @@ const MAX_ART_BYTES = 8 * 1024 * 1024; // as Library.saveArt
 const MAX_EPISODES = 300;
 const MAX_TEXT = 20000; // characters of a title or description looked at
 const KEEP_NEW = 3; // a new subscription marks all but the latest three as played
+
+const COVER_RE = /^(cover|folder|front)\.(jpe?g|png|webp|gif)$/i;
 
 const arr = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
 
@@ -92,15 +97,69 @@ function parseFeed(xml) {
 }
 
 class Podcasts extends EventEmitter {
-    /** fetch(url, options, from): from is the feed the address came out of, which decides where it may go (see main.js). */
-    constructor({ file, fetch, saveArt }) {
+    /**
+     * fetch(url, options, from): from is the feed the address came out of, which decides where it may go (see main.js).
+     * saveArt(bytes, type) keeps a picture and gives its name; artPath(name) is its file.
+     * idOf(path): the collection's id for a file, null when it isn't in the collection.
+     */
+    constructor({ file, fetch, saveArt, artPath = () => null, idOf = () => null }) {
         super();
-        this.store = new JsonStore(file, { feeds: [] });
+        // files: { "<feed>/<episode>": path } for downloaded episodes.
+        this.store = new JsonStore(file, { feeds: [], files: {} });
         this.fetch = fetch;
         this.saveArt = saveArt;
+        this.artPath = artPath;
+        this.idOf = idOf;
     }
 
-    list() { return this.store.data.feeds; }
+    /** The subscriptions for the window. A downloaded episode has file, its id in the collection. */
+    list() {
+        return this.store.data.feeds.map((f) => ({
+            ...f,
+            episodes: f.episodes.map((e) => {
+                const file = this.savedId(f.id, e.id);
+                return file ? { ...e, file } : e;
+            }),
+        }));
+    }
+
+    savedPath(feedId, epId) {
+        const files = this.store.data.files, key = `${feedId}/${epId}`;
+        return Object.hasOwn(files, key) ? files[key] : null;
+    }
+
+    savedId(feedId, epId) {
+        const p = this.savedPath(feedId, epId);
+        return p ? this.idOf(p) : null;
+    }
+
+    /** Every downloaded episode that's in the collection now, as one string: has it changed since? */
+    savedKey() {
+        return Object.values(this.store.data.files).map((p) => this.idOf(p)).filter(Boolean).join();
+    }
+
+    setSaved(feedId, epId, file) {
+        if (file) this.store.data.files[`${feedId}/${epId}`] = file;
+        else delete this.store.data.files[`${feedId}/${epId}`];
+        this.store.save();
+    }
+
+    /** Puts a podcast's picture in its folder, unless there's one already. */
+    async saveCover(feed, dir) {
+        const src = feed.art && this.artPath(feed.art);
+        if (!src || (await fs.promises.readdir(dir)).some((n) => COVER_RE.test(n))) return;
+        await fs.promises.copyFile(src, path.join(dir, `cover${path.extname(src)}`));
+    }
+
+    /** Removes that picture and the folder once nothing else is in it. One put there by hand stays. */
+    async dropCover(feed, dir) {
+        const src = feed?.art && this.artPath(feed.art);
+        const names = await fs.promises.readdir(dir);
+        const file = names.length === 1 && COVER_RE.test(names[0]) ? path.join(dir, names[0]) : null;
+        if (!src || !file || !(await fs.promises.readFile(file)).equals(await fs.promises.readFile(src))) return;
+        await fs.promises.unlink(file);
+        await fs.promises.rmdir(dir);
+    }
 
     find(id) { return this.store.data.feeds.find((f) => f.id === id) || null; }
 
@@ -153,7 +212,10 @@ class Podcasts extends EventEmitter {
             try {
                 const f = await this.fetchFeed(feed.url);
                 const known = new Map(feed.episodes.map((e) => [e.id, e]));
-                feed.episodes = f.episodes.map((e) => ({ ...e, played: known.get(e.id)?.played ?? false }));
+                const now = new Set(f.episodes.map((e) => e.id));
+                // Feeds drop their oldest episodes; a downloaded one stays.
+                const kept = feed.episodes.filter((e) => !now.has(e.id) && this.savedId(feed.id, e.id));
+                feed.episodes = [...f.episodes.map((e) => ({ ...e, played: known.get(e.id)?.played ?? false })), ...kept];
                 Object.assign(feed, { title: f.title, author: f.author, description: f.description, checked: Date.now() });
                 if (!feed.art && f.image) feed.art = await this.fetchArt(f.image, feed.url);
             } catch (err) {

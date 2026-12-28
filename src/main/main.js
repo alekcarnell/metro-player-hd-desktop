@@ -10,9 +10,10 @@ const { JsonStore } = require('./store');
 const { Library } = require('./library');
 const Libraries = require('./libraries');
 const { Podcasts } = require('./podcasts');
+const { Downloads } = require('./downloads');
 const { Devices, SYNC_KINDS, SLOTS, matchFiles } = require('./devices');
 const { WirelessSync } = require('./wireless');
-const { safeJoin, mimeFor, parseRange } = require('./paths');
+const { safeJoin, mimeFor, parseRange, idFor } = require('./paths');
 const { cleanPlaylists, buildM3u8 } = require('./playlists');
 const { isPrivateHost } = require('./netguard');
 const { Updates } = require('./updates');
@@ -50,7 +51,7 @@ protocol.registerSchemesAsPrivileged([
 ]);
 Menu.setApplicationMenu(null);
 
-let state, library, podcasts, devices, wireless, updates, win;
+let state, library, podcasts, downloads, devices, wireless, updates, win;
 let afterBoot = () => {}; // set at start-up: starts the library's first check once the window has booted
 const STARTUP_SCAN_AFTER_BOOT_MS = 2000;
 const STARTUP_SCAN_LATEST_MS = 10000;
@@ -184,7 +185,7 @@ function registerProtocols() {
 async function serveMedia(request) {
     const url = new URL(request.url);
     if (url.host !== 'lib') return notFound();
-    const [, kind, a = '', b = ''] = url.pathname.split('/').map((s) => { try { return decodeURIComponent(s); } catch { return ''; } });
+    const [, kind, a = '', b = '', c = ''] = url.pathname.split('/').map((s) => { try { return decodeURIComponent(s); } catch { return ''; } });
     switch (kind) {
     case 'track':
     case 'book':
@@ -206,6 +207,10 @@ async function serveMedia(request) {
         return p ? serveLocal(p, request, { cache: true }) : notFound();
     }
     case 'episode': {
+        // c: the downloaded file's id. Without it the episode streams, also when it was downloaded meanwhile:
+        // the two can differ (ads put in per download), and a player asks for the rest of what it started.
+        const saved = c && podcasts.savedPath(a, b);
+        if (saved && await fsp.access(saved).then(() => true, () => false)) return serveLocal(saved, request);
         const target = podcasts.enclosure(a, b);
         return target ? proxyEpisode(target, request, podcasts.find(a).url) : notFound();
     }
@@ -424,6 +429,7 @@ function registerIpc() {
     const bootData = (opts) => ({
         library: library.forWindow({ full: true, have: typeof opts?.libraryKey === 'string' ? opts.libraryKey : null }),
         podcasts: podcasts.list(),
+        downloads: downloads.state(),
         state: {
             ratings: state.data.ratings, pins: state.data.pins, history: state.data.history,
             playCounts: state.data.playCounts, positions: state.data.positions, burn: state.data.burn, stats: state.data.stats,
@@ -522,6 +528,17 @@ function registerIpc() {
     handle('podcast:refresh', (_e, id) => podcasts.refresh(typeof id === 'string' ? id : undefined));
     handle('podcast:remove', (_e, id) => podcasts.remove(String(id)));
     handle('podcast:played', (_e, epId, played) => podcasts.setPlayed(String(epId), Boolean(played)));
+
+    // Episodes saved as files (see downloads.js).
+    handle('podcast:download', async (_e, feedId, epId) => {
+        try { return { ok: true, id: await downloads.start(String(feedId), String(epId)) }; }
+        catch (err) { return { ok: false, canceled: err.canceled === true, error: err.message }; }
+    });
+    handle('podcast:stop', (_e, feedId, epId) => downloads.cancel(String(feedId), String(epId)));
+    handle('podcast:delete', async (_e, feedId, epId) => {
+        try { return { ok: await downloads.remove(String(feedId), String(epId)) }; }
+        catch (err) { console.warn('[podcasts] delete:', err.message); return { ok: false, error: 'The episode couldn’t be deleted.' }; }
+    });
 
     // Everything, for a window that started from its kept collection and now needs the records (a scan changed something).
     handle('library:full', () => library.forWindow({ full: true }));
@@ -641,6 +658,24 @@ function librariesChanged(changed) {
     library.scan({ full: false, roots });
 }
 
+/** The folder downloaded episodes go in: the podcasts library's first, or a Podcasts folder made in the home folder. */
+async function podcastsFolder() {
+    const lib = state.data.libraries;
+    if (lib.podcasts.length) {
+        // Not made again when it's missing: it may be on a drive that isn't connected.
+        await fsp.access(lib.podcasts[0]).catch(() => { throw new Error('The Podcasts folder isn’t available.'); });
+        return lib.podcasts[0];
+    }
+    const dir = path.join(app.getPath('home'), 'Podcasts');
+    await fsp.mkdir(dir, { recursive: true });
+    if (!lib.podcasts.length) {
+        Libraries.setLocation(lib, 'podcasts', dir);
+        librariesChanged([dir]);
+        send('libraries:changed', lib);
+    }
+    return dir;
+}
+
 /** First run, or settings from before libraries: see Libraries.migrate. */
 function startingLibraries(data) {
     if (process.env.METRO_FOLDERS) {
@@ -683,14 +718,18 @@ if (!app.requestSingleInstanceLock()) {
             file: path.join(dataDir, 'podcasts.json'),
             fetch: podcastFetch,
             saveArt: (buf, type) => library.saveArt(buf, type),
+            artPath: (name) => library.artPath(name),
+            idOf: (p) => (library.recordFor(idFor(p)) ? idFor(p) : null),
         });
+        downloads = new Downloads({ podcasts, library, fetch: podcastFetch, folder: podcastsFolder, trash: (file) => shell.trashItem(file) });
+        downloads.on('progress', (p) => send('podcast:progress', p));
         devices = new Devices({ state, library, dataDir });
         wireless = new WirelessSync({
             dataDir,
             media: (id) => {
                 const rec = library.recordFor(id);
                 const file = rec && SYNC_KINDS.reduce((p, k) => p || library.pathFor(id, k), null);
-                return file ? { rec: library.forSync(file, rec), file } : null;
+                return file ? { rec: library.forSync(file, rec), file, art: rec.art ? library.artPath(rec.art) : null } : null;
             },
             match: (files) => matchFiles(Object.entries(library.store.data.items).map(([p, rec]) => library.forSync(p, rec)), files),
         });
@@ -700,8 +739,11 @@ if (!app.requestSingleInstanceLock()) {
         wireless.on('asking', (p) => send('device:asking', p));
         wireless.on('progress', (p) => send('wireless:progress', p));
 
+        let saved = podcasts.savedKey();
         library.on('changed', () => {
             send('library:changed', library.forWindow());
+            const now = podcasts.savedKey();
+            if (now !== saved) { saved = now; send('podcasts:changed', podcasts.list()); } // a downloaded episode came or went
             // New or moved songs may match files already on a device.
             for (const slot of Object.keys(SLOTS)) if (devices.get(slot)?.scannedAt && !devices.scans[slot]) devices.resolve(slot);
             send('device:synced', syncedMap());
@@ -738,6 +780,7 @@ if (!app.requestSingleInstanceLock()) {
     app.on('before-quit', () => {
         state?.flush();
         library?.flush();
+        downloads?.stop();
         podcasts?.store.flush();
         devices?.flush();
         wireless?.flush();

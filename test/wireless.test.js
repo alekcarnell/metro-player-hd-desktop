@@ -378,7 +378,7 @@ test('audiobooks are queued with their folder, once the phone app says it takes 
     const { w, ph, phoneId, media } = await pairedWithMedia(t);
     const file = path.join(tmpDir(), '01.mp3');
     fs.writeFileSync(file, 'book!');
-    const rec = { id: 'b1', kind: 'book', file: '01.mp3', title: 'One', bookDir: path.join('Herbert', 'Dune'), size: 5 };
+    const rec = { id: 'b1', kind: 'book', file: '01.mp3', title: 'One', subdir: path.join('Herbert', 'Dune'), size: 5 };
     media.b1 = { file, rec };
     assert.throws(() => w.queue(phoneId, ['b1']), /Update Metro Player on P/);
     assert.equal(w.queue(phoneId, ['s1']).queued, 1, 'songs still go');
@@ -387,6 +387,37 @@ test('audiobooks are queued with their folder, once the phone app says it takes 
     const r = await ph.request(w.port, 'GET', '/v1/queue');
     assert.deepEqual(r.body.items.slice(1).map((i) => [i.id, i.kind, i.path]), [['b1', 'book', 'Audiobooks/Herbert/Dune/01.mp3']]);
     assert.deepEqual(matchFiles([rec], [{ kind: 'book', path: 'Audiobooks/Metro Player/Herbert/Dune/01.mp3', size: 5 }]), ['b1']);
+});
+
+test('episodes and covers go over Wi-Fi, once the phone app says it takes them', async (t) => {
+    const { matchFiles } = require('../src/main/devices');
+    const { w, ph, phoneId, media } = await pairedWithMedia(t);
+    const dir = tmpDir(), file = path.join(dir, '2026-12-15 One.mp3'), art = path.join(dir, 'art.jpg');
+    fs.writeFileSync(file, 'episode');
+    fs.writeFileSync(art, 'picture');
+    const rec = { id: 'e1', kind: 'podcast', file: path.basename(file), title: 'One', subdir: 'Tape Hiss', size: 7, art: '0123456789abcdef.jpg' };
+    media.e1 = { file, rec, art };
+    media.s1.rec.art = rec.art;
+    media.s1.art = art;
+    await ph.request(w.port, 'POST', '/v1/inventory', { files: [], books: true });
+    assert.throws(() => w.queue(phoneId, ['e1']), /Update Metro Player on P to sync podcasts/);
+    await ph.request(w.port, 'POST', '/v1/inventory', { files: [], books: true, podcasts: true });
+    assert.equal((await raw(w.port, '/v1/cover/e1', ph.identity)).status, 404, 'not queued, so not served');
+    w.queue(phoneId, ['e1', 's1', 's2']);
+    const r = await ph.request(w.port, 'GET', '/v1/queue');
+    assert.deepEqual(r.body.items.map((i) => [i.id, i.kind, i.path, i.cover]), [
+        ['e1', 'podcast', 'Podcasts/Tape Hiss/2026-12-15 One.mp3', rec.art],
+        ['s1', 'song', 'Music/AC_DC/Live_ 1992/one.mp3', undefined], ['s2', 'song', r.body.items[2].path, undefined],
+    ]);
+    const f = await raw(w.port, '/v1/cover/e1', ph.identity);
+    assert.deepEqual([f.status, f.headers['content-type'], f.body.toString()], [200, 'image/jpeg', 'picture']);
+    assert.equal((await raw(w.port, '/v1/file/e1', ph.identity)).body.toString(), 'episode');
+    assert.equal((await raw(w.port, '/v1/cover/s2', ph.identity)).status, 404, 'has none');
+    assert.equal((await raw(w.port, '/v1/cover/e1', makeSelfSigned())).status, 401);
+    const files = [{ kind: 'podcast', path: 'Podcasts/Tape Hiss/2026-12-15 One.mp3', size: 7, key: 'k1' }];
+    assert.deepEqual(matchFiles([rec], files), ['e1']);
+    await ph.request(w.port, 'POST', '/v1/inventory', { files, podcasts: true, total: 100, free: 50 });
+    assert.equal(w.info().phones[0].space.podcastBytes, 7);
 });
 
 test('a playlist dropped on a phone waits after its songs, and the phone says when it wrote it', async (t) => {
@@ -485,7 +516,7 @@ test('a phone that connects is asked what it has, and its list becomes what’s 
     assert.equal(info.scanning, false);
     assert.equal(info.files, 3);
     assert.deepEqual(info.screen, { w: 1080, h: 2400, mm: 63.6, corner: 70, cutout: { x: 508, y: 38, w: 64, h: 64 } });
-    assert.deepEqual(info.space, { total: 1000000, free: 400000, musicBytes: 1038, videoBytes: 0, pictureBytes: 0, bookBytes: 0 });
+    assert.deepEqual(info.space, { total: 1000000, free: 400000, musicBytes: 1038, videoBytes: 0, pictureBytes: 0, bookBytes: 0, podcastBytes: 0 });
     assert.deepEqual(w.syncedMap()[`wifi:${phoneId}`].sort(), ['s1', 's2']);
     await ph.request(w.port, 'POST', '/v1/inventory', { files: [], screen: { w: '1', h: 5 } });
     assert.equal(w.info().phones[0].screen.w, 1080, 'a bad screen keeps the last good one');

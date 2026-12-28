@@ -185,6 +185,19 @@ const trackOrder = (a, b) => (a.disc || 1) - (b.disc || 1) || (a.n ?? 999) - (b.
 const albumOrder = (a, b) => (a.year || 0) - (b.year || 0) || byName(a.title, b.title);
 const artistOrder = (a, b) => byName(sortKey(a.name), sortKey(b.name));
 
+/** The genre of songs whose tags don't name one. */
+export const NO_GENRE = 'Unknown Genre';
+
+/** The genres a tag names, spelled as written: "Rock / Pop" is Rock and Pop. The Android app splits the same way (genreNames in Library.kt). */
+export function genreNames(tag) {
+    const out = new Map();
+    for (const part of String(tag || '').split(/[/|,;\\]/)) {
+        const name = part.trim(), key = name.toLowerCase();
+        if (name && !out.has(key)) out.set(key, name);
+    }
+    return [...out.values()];
+}
+
 export function buildLibrary(snap) {
     folderOf.clear(); folderDisc.clear(); titleOf.clear();
     const artists = new Map(), albums = new Map(), genres = new Map(), songs = [];
@@ -218,13 +231,17 @@ export function buildLibrary(snap) {
         const s = {
             kind: 'song', id: r.id, title: r.title, n: r.trackNo, disc: discOf(r), len: r.duration || 0,
             year: r.year, genre: r.genre, added: r.added, album: al, artist: ar,
-            who: r.artist, from: al.title, src: `media://lib/track/${r.id}`,
+            who: r.artist, from: al.title, src: `media://lib/track/${r.id}`, genres: [],
         };
         al.songs.push(s); songs.push(s); ar.songCount++;
-        const gName = (r.genre || '').trim() || 'Unknown Genre', gKey = gName.toLowerCase();
-        let g = genres.get(gKey);
-        if (!g) { g = { kind: 'genre', id: 'gn' + hash(gKey).toString(36), name: gName, songs: [], albums: new Set() }; genres.set(gKey, g); }
-        g.songs.push(s); g.albums.add(al); s.g = g;
+        // In every genre its tag names, or with the other songs that have none.
+        const named = genreNames(r.genre);
+        for (const name of named.length ? named : [NO_GENRE]) {
+            const key = name.toLowerCase();
+            let g = genres.get(key);
+            if (!g) { g = { kind: 'genre', id: 'gn' + hash(key).toString(36), names: [], songs: [], albums: new Set() }; genres.set(key, g); }
+            g.names.push(name); g.songs.push(s); g.albums.add(al); s.genres.push(g);
+        }
         if (r.year && (!al.year || r.year > al.year)) al.year = r.year;
         if (r.added < al.added) al.added = r.added;
         if (!al.artName && r.art) al.artName = r.art;
@@ -241,8 +258,12 @@ export function buildLibrary(snap) {
     }
     M.artists = [...artists.values()].sort(artistOrder);
     M.albums = [...albums.values()];
-    M.genres = [...genres.values()].map((g) => Object.assign(g, { albums: [...g.albums] }))
-        .sort((a, b) => (a.name === 'Unknown Genre') - (b.name === 'Unknown Genre') || byName(a.name, b.name));
+    for (const g of genres.values()) {
+        g.name = mostCommon(g.names);
+        delete g.names;
+        g.albums = [...g.albums];
+    }
+    M.genres = [...genres.values()].sort((a, b) => (a.name === NO_GENRE) - (b.name === NO_GENRE) || byName(a.name, b.name));
     M.songs = songs;
     M.books = buildBooks(snap.books || []);
     localPods = buildLocalPodcasts(snap.podcasts || []);
@@ -367,10 +388,24 @@ export function buildLocalPodcasts(recs) {
     return [...series.values()];
 }
 
+/** A subscription's downloaded episodes are files in the podcasts library too: they're shown with the subscription only. */
+function withoutDownloads(p, mine) {
+    const eps = p.eps.filter((e) => !mine.has(e.id));
+    if (eps.length === p.eps.length) return p;
+    const rest = { ...p, eps };
+    for (const e of eps) e.pod = rest;
+    return rest;
+}
+
 function joinPodcasts() {
-    M.podcasts = [...feedPods, ...localPods].sort((a, b) => byName(a.title, b.title));
+    const mine = new Set(feedPods.flatMap((p) => p.eps.map((e) => e.file)).filter(Boolean));
+    const local = mine.size ? localPods.map((p) => withoutDownloads(p, mine)).filter((p) => p.eps.length) : localPods;
+    M.podcasts = [...feedPods, ...local].sort((a, b) => byName(a.title, b.title));
     reindex();
 }
+
+/** An episode's file in the collection, which is what goes on a device; null when it hasn't been downloaded. */
+export const episodeFile = (e) => (e.local ? e.id : e.file);
 
 /** Marks an episode played or not, wherever its mark is kept. */
 export function markPlayed(e, on) {
@@ -387,7 +422,9 @@ export function buildPodcasts(list) {
         const p = { kind: 'podcast', id: f.id, title: f.title, by: f.author, desc: f.description, art: artUrl(f.art), url: f.url, eps: [] };
         p.eps = f.episodes.map((e) => ({
             kind: 'episode', id: e.id, title: e.title, len: e.duration || 0, date: e.date, played: e.played,
-            summary: e.summary, who: f.title, from: f.author || f.title, pod: p, src: `media://lib/episode/${f.id}/${e.id}`,
+            summary: e.summary, who: f.title, from: f.author || f.title, pod: p, file: e.file || null, video: /^video\//i.test(e.type || ''),
+            // The file's id is in the address, so one that's already streaming carries on as it was.
+            src: `media://lib/episode/${f.id}/${e.id}${e.file ? `/${e.file}` : ''}`,
         }));
         return p;
     });
@@ -399,7 +436,7 @@ function reindex() {
     for (const list of [M.songs, M.albums, M.artists, M.genres, M.videos, M.books]) for (const x of list) m.set(x.id, x);
     for (const b of M.books) for (const p of b.parts) m.set(p.id, p);
     for (const f of M.pictureFolders) { m.set(f.id, f); for (const p of f.pics) m.set(p.id, p); }
-    for (const p of M.podcasts) { m.set(p.id, p); for (const e of p.eps) m.set(e.id, e); }
+    for (const p of M.podcasts) { m.set(p.id, p); for (const e of p.eps) { m.set(e.id, e); if (e.file) m.set(e.file, e); } }
     M.byId = m;
 }
 

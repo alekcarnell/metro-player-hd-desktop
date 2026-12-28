@@ -34,19 +34,23 @@
 //   GET  /v1/events → text/event-stream, kept open while Metro Player is open on the phone.
 //                     "queue" events say what's waiting; the open stream is what makes the
 //                     phone's icon on the desktop light up.
-//   GET  /v1/queue  → { items: [{ id, kind, size, path, title, artist, album }],
+//   GET  /v1/queue  → { items: [{ id, kind, size, path, title, artist, album, cover? }],
 //                       playlists: [{ id, name, songs: [{ path, title, artist, album, duration }] }] }
-//                     path is where it goes on the phone: Music/Artist/Album/file, or Videos/file.
+//                     path is where it goes on the phone: Music/Artist/Album/file, Videos/file,
+//                     Audiobooks/folder/file or Podcasts/series/file. cover, on an audiobook file or
+//                     an episode, names its picture: the same name is the same picture.
 //                     A playlist's songs are listed in order with the same paths, so the phone can
 //                     find each one where it put it (or by its tags) and write the playlist file.
 //                     Playlists come after the files they list.
 //   GET  /v1/file/<id> → the file, with Range support so a broken download can carry on.
 //                     Only ids in that phone's queue are served.
+//   GET  /v1/cover/<id> → the picture named by that item's cover. Also only for ids in the queue.
 //   POST /v1/done   { id, result: "copied" | "skipped" | "failed", error? } → { ok, left }
 //                   { playlist: id, result, error? } for a playlist
-//   POST /v1/inventory { files: [...], playlists?: [{ id, name }], total, free } → { ok, files, matched }
+//   POST /v1/inventory { files: [...], playlists?: [{ id, name }], total, free, books?, podcasts? } → { ok, files, matched }
 //                     what's on the phone, asked for with an "inventory" event. A song's key is
-//                     the phone's own id for it.
+//                     the phone's own id for it. books and podcasts: true from an app that knows
+//                     where to put those; they aren't sent to one that doesn't.
 //   A "delete" event { job, files: [{ key, path }] } asks the phone to delete songs from its list.
 //   POST /v1/deleted { job, deleted: [key], asking? } → { ok }
 //                     which ones are gone. asking: Android wants a yes on the phone for that many
@@ -87,7 +91,7 @@ const DELETE_WAIT_MS = 150 * 1000; // the phone itself waits two minutes for a y
 const MAX_PHONES = 16;
 const SEEN_SAVE_MS = 60 * 1000;
 const HEARTBEAT_MS = 20 * 1000; // keeps an idle event stream open through routers, and shows when it's gone
-const FILE_KINDS = new Set(['video', 'picture', 'book']); // anything else is a song
+const FILE_KINDS = new Set(['video', 'picture', 'book', 'podcast']); // anything else is a song
 const STREAMED = Symbol('streamed'); // a route that wrote its own reply
 // Interfaces that aren't the home network: containers, VMs and VPNs.
 const SKIP_IFACE = /^(lo|docker|br-|veth|virbr|vmnet|vboxnet|lxc|lxd|podman|cni|flannel|tailscale|zt|tun|tap|wg)/i;
@@ -152,9 +156,9 @@ class HttpError extends Error {
 class WirelessSync extends EventEmitter {
     /**
      * @param {{ dataDir: string, name?: string, now?: () => number, port?: number, advertise?: boolean,
-     *   media?: (id: string) => ({ file: string, rec: object } | null) }} opts
+     *   media?: (id: string) => ({ file: string, rec: object, art?: string } | null) }} opts
      *   port overrides the saved port (tests pass 0 for any free port); advertise: false skips mDNS;
-     *   media looks up a song or video in the collection: its file and its record;
+     *   media looks up a song or video in the collection: its file, its record and its picture's file;
      *   match turns the files a phone lists into collection ids (see Devices' matchFiles).
      */
     constructor({ dataDir, name = os.hostname(), now = Date.now, port, advertise = true, media = () => null, match = () => [] } = {}) {
@@ -162,7 +166,7 @@ class WirelessSync extends EventEmitter {
         this.media = media;
         this.match = match;
         this.checking = new Map(); // phone id -> timer, while waiting for its list of files
-        this.songs = new Map(); // phone id -> the songs and audiobook files it listed since the app started, with their matches
+        this.songs = new Map(); // phone id -> the songs, audiobook files and episodes it listed since the app started, with their matches
         this.deletes = new Map(); // job id -> { phoneId, settle }
         this.streams = new Map(); // phone id -> Set of open event-stream responses
         this.advertise = advertise;
@@ -322,7 +326,7 @@ class WirelessSync extends EventEmitter {
     }
 
     /**
-     * Adds songs, videos, pictures and audiobooks to a phone's queue. Anything already queued is left where it is;
+     * Adds songs, videos, pictures, audiobooks and episodes to a phone's queue. Anything already queued is left where it is;
      * something synced before is sent again, and the phone skips it if it still has it.
      * Playlists ([{ id, name, ids }], see playlists.js cleanPlaylists) wait in the phone's list
      * queue; one queued again replaces the waiting copy. Returns { queued, already, lists, connected, name }.
@@ -330,7 +334,9 @@ class WirelessSync extends EventEmitter {
     queue(phoneId, ids, playlists = []) {
         const phone = this.store.data.phones.find((p) => p.id === phoneId);
         if (!phone) throw new Error('That phone isn’t paired any more.');
-        if (!phone.books && ids.some((id) => this.media(id)?.rec.kind === 'book')) throw new Error(`Update Metro Player on ${phone.name} to sync audiobooks over Wi-Fi.`);
+        for (const [kind, takes, what] of [['book', phone.books, 'audiobooks'], ['podcast', phone.podcasts, 'podcasts']]) {
+            if (!takes && ids.some((id) => this.media(id)?.rec.kind === kind)) throw new Error(`Update Metro Player on ${phone.name} to sync ${what} over Wi-Fi.`);
+        }
         const waiting = new Set(phone.queue);
         let queued = 0, already = 0;
         for (const id of ids) {
@@ -380,7 +386,7 @@ class WirelessSync extends EventEmitter {
         }));
         const ids = this.match(files);
         phone.synced = ids;
-        this.songs.set(phone.id, files.filter((f) => f.kind === 'song' || f.kind === 'book'));
+        this.songs.set(phone.id, files.filter((f) => f.kind !== 'video' && f.kind !== 'picture'));
         if (Array.isArray(body.playlists)) {
             // The phone sends names only; the songs are kept from when each was synced.
             const songs = new Map((phone.playlists || []).filter((x) => x.id && x.ids).map((x) => [x.id, x.ids]));
@@ -389,10 +395,11 @@ class WirelessSync extends EventEmitter {
                 .map((pl) => (songs.has(pl.id) ? { ...pl, ids: songs.get(pl.id) } : pl));
         }
         phone.files = files.length;
-        phone.books = body.books === true; // older phone apps would file audiobooks under music
+        phone.books = body.books === true; // older phone apps would file these under music
+        phone.podcasts = body.podcasts === true;
         phone.screen = cleanScreen(body.screen) || phone.screen || null;
         const sum = (kind) => files.reduce((t, f) => t + (f.kind === kind ? f.size || 0 : 0), 0);
-        phone.space = num(body.total) ? { total: body.total, free: num(body.free) ?? 0, musicBytes: sum('song'), videoBytes: sum('video'), pictureBytes: sum('picture'), bookBytes: sum('book') } : null;
+        phone.space = num(body.total) ? { total: body.total, free: num(body.free) ?? 0, musicBytes: sum('song'), videoBytes: sum('video'), pictureBytes: sum('picture'), bookBytes: sum('book'), podcastBytes: sum('podcast') } : null;
         phone.scannedAt = this.now();
         clearTimeout(this.checking.get(phone.id));
         this.checking.delete(phone.id);
@@ -413,7 +420,7 @@ class WirelessSync extends EventEmitter {
     }
 
     /**
-     * Asks a connected phone to delete songs or audiobook files: every copy of each. ids are collection ids or a
+     * Asks a connected phone to delete songs, audiobook files or episodes: every copy of each. ids are collection ids or a
      * stranger's id. Resolves, once the phone has answered, to { deleted: [ids], failed: [ids], files }
      * (files: the phone's entries that went). Emits 'asking' when the phone's owner has to say yes there.
      */
@@ -491,6 +498,7 @@ class WirelessSync extends EventEmitter {
                 id, kind: FILE_KINDS.has(rec.kind) ? rec.kind : 'song', size: rec.size || 0,
                 path: destRel('', rec, file).split(path.sep).join('/'),
                 title: rec.title || '', artist: rec.albumArtist || rec.artist || '', album: rec.album || '',
+                ...(m.art && (rec.kind === 'book' || rec.kind === 'podcast') ? { cover: rec.art } : {}),
             });
         }
         if (items.length !== phone.queue.length) { phone.queue = items.map((i) => i.id); this.store.save(); }
@@ -528,13 +536,15 @@ class WirelessSync extends EventEmitter {
         return STREAMED;
     }
 
-    async serveFile(phone, id, req, res) {
+    /** Sends a queued item's file, or the picture that goes with it. */
+    async serveFile(phone, id, req, res, { cover = false } = {}) {
         if (!phone.queue.includes(id)) throw new HttpError(404, 'not-queued');
         const m = this.media(id);
-        if (!m) throw new HttpError(404, 'gone');
+        const file = cover ? m?.art : m?.file;
+        if (!file) throw new HttpError(404, 'gone');
         let st;
-        try { st = await fs.promises.stat(m.file); } catch { throw new HttpError(404, 'gone'); }
-        const headers = { 'Content-Type': mimeFor(m.file), 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' };
+        try { st = await fs.promises.stat(file); } catch { throw new HttpError(404, 'gone'); }
+        const headers = { 'Content-Type': mimeFor(file), 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' };
         let stream;
         const range = req.headers.range;
         if (range) {
@@ -543,11 +553,11 @@ class WirelessSync extends EventEmitter {
             headers['Content-Range'] = `bytes ${r.start}-${r.end}/${st.size}`;
             headers['Content-Length'] = r.end - r.start + 1;
             res.writeHead(206, headers);
-            stream = fs.createReadStream(m.file, { start: r.start, end: r.end });
+            stream = fs.createReadStream(file, { start: r.start, end: r.end });
         } else {
             headers['Content-Length'] = st.size;
             res.writeHead(200, headers);
-            stream = fs.createReadStream(m.file);
+            stream = fs.createReadStream(file);
         }
         stream.on('error', () => res.destroy());
         res.on('close', () => stream.destroy());
@@ -651,10 +661,11 @@ class WirelessSync extends EventEmitter {
         if (pathname === '/v1/unpair' && req.method === 'POST') { this.forget(phone.id, req.socket); return { ok: true }; }
         if (pathname === '/v1/events' && req.method === 'GET') return this.openStream(phone, req, res);
         if (pathname === '/v1/queue' && req.method === 'GET') return { items: this.queueItems(phone), playlists: this.queuePlaylists(phone) };
-        if (pathname.startsWith('/v1/file/') && req.method === 'GET') {
+        const item = /^\/v1\/(file|cover)\/(.+)$/.exec(pathname);
+        if (item && req.method === 'GET') {
             let id;
-            try { id = decodeURIComponent(pathname.slice('/v1/file/'.length)); } catch { throw new HttpError(400, 'bad-id'); }
-            return this.serveFile(phone, id, req, res);
+            try { id = decodeURIComponent(item[2]); } catch { throw new HttpError(400, 'bad-id'); }
+            return this.serveFile(phone, id, req, res, { cover: item[1] === 'cover' });
         }
         if (pathname === '/v1/done' && req.method === 'POST') return this.done(phone, req);
         if (pathname === '/v1/deleted' && req.method === 'POST') return this.deleted(phone, req);

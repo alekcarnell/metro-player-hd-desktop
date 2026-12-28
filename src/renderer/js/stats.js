@@ -1,7 +1,7 @@
 // Social: your listening stats. Listening time is recorded by player.js into
 // store.stats (seconds); play counts and ratings come from the same store.
 import { esc, plural, dayKey, dateLabel } from './util.js';
-import { M, get } from './model.js';
+import { M, get, NO_GENRE } from './model.js';
 import { store, normalizeStats } from './state.js';
 import { img } from './views.js';
 
@@ -96,8 +96,8 @@ export function viewStats(v) {
         a.time += t; a.plays += n; artists.set(song.artist, a);
         const al = albums.get(song.album) || { time: 0, plays: 0 };
         al.time += t; al.plays += n; albums.set(song.album, al);
-        const g = (song.genre || '').trim();
-        if (g) genres.set(g, (genres.get(g) || 0) + (t || n * song.len));
+        // Listening counts in full for each of a song's genres.
+        for (const g of song.genres) if (g.name !== NO_GENRE) genres.set(g.name, (genres.get(g.name) || 0) + (t || n * song.len));
     }
     const totalPlays = Object.values(plays).reduce((a, b) => a + b, 0);
     const hasData = s.total >= 30 || totalPlays > 0;

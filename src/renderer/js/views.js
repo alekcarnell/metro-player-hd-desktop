@@ -3,7 +3,7 @@
 import { $, esc, fmt, dur, plural, dateLabel, byName, bytes } from './util.js';
 import { viewQuickplay } from './quickplay.js';
 import { I } from './icons.js';
-import { M, get, artFor, realArt, deviceLibrary, findPlaylist, favoritesPlaylist, bookLeft, chapterAt } from './model.js';
+import { M, get, NO_GENRE, artFor, realArt, deviceLibrary, findPlaylist, favoritesPlaylist, bookLeft, chapterAt, episodeFile } from './model.js';
 import { S, store, place } from './state.js';
 import { listFilled, paintSel } from './select.js';
 import { cur, P, SPEEDS, bookSpeed } from './player.js';
@@ -245,7 +245,7 @@ function leftHead(n, one, many, key, extra = '') {
 function byNameSetting(list, key) {
     if (store.settings[key] !== 'za') return list;
     const out = list.slice().reverse();
-    const i = out.findIndex((g) => g.name === 'Unknown Genre');
+    const i = out.findIndex((g) => g.name === NO_GENRE);
     if (i >= 0) out.push(out.splice(i, 1)[0]);
     return out;
 }
@@ -343,7 +343,7 @@ export function fillSongs() {
     const one = place().album && shown(place().album);
     const ar = pickedArtist(), g = pickedGenre();
     const als = one ? [one] : ar ? ar.albums : scopeAlbums();
-    const groups = als.map((a) => [a, g ? a.songs.filter((s) => s.g === g) : a.songs]).filter(([, ss]) => ss.length);
+    const groups = als.map((a) => [a, g ? a.songs.filter((s) => s.genres.includes(g)) : a.songs]).filter(([, ss]) => ss.length);
     let list = groups.flatMap(([, ss]) => ss);
     const by = store.settings.songSort;
     if (by === 'az' || by === 'za') {
@@ -566,6 +566,20 @@ export function epLength(e) {
     return e.len ? fmt(e.len) : '';
 }
 
+/** An episode's download: a button to start it, how far it's got (click to stop), or a mark that it's here. */
+export function dlCell(e) {
+    const d = S.downloads[e.id];
+    if (e.local || e.video) return '<span></span>';
+    if (d) {
+        const got = d.total ? Math.min(100, (d.done / d.total) * 100) : 0;
+        return `<button class="dl busy" data-dl="${esc(e.id)}" aria-label="Stop download" title="Stop download${d.total ? `  ${Math.floor(got)}%` : ''}"><svg viewBox="0 0 24 24" aria-hidden="true"><circle class="all" cx="12" cy="12" r="8"/><circle class="got" cx="12" cy="12" r="8" pathLength="100" stroke-dasharray="${got.toFixed(1)} 100"/><path class="f" d="M9.5 9.5h5v5h-5z"/></svg></button>`;
+    }
+    if (e.file) return `<span class="dl on" data-dl="${esc(e.id)}" role="img" aria-label="Downloaded" title="Downloaded">${I.download}</span>`;
+    return `<button class="dl" data-dl="${esc(e.id)}" aria-label="Download" title="Download">${I.download}</button>`;
+}
+
+const epRow = (e) => `<div class="row ep" data-ref="episode:${esc(e.id)}" tabindex="0"${e.video ? '' : ' draggable="true"'} title="${esc(e.summary || '')}"><span>${e.played ? '' : '<i class="dot" title="Not played"></i>'}</span><span class="title">${esc(e.title)}</span>${dlCell(e)}${onDevice(episodeFile(e) || '')}<span class="date">${dateLabel(e.date)}</span><span class="len">${epLength(e)}</span></div>`;
+
 function viewPodcasts(v) {
     const pods = M.podcasts;
     if (!pods.length) {
@@ -573,14 +587,19 @@ function viewPodcasts(v) {
         return;
     }
     if (S.pod >= pods.length) S.pod = 0;
-    const p = pods[S.pod];
+    showPodcasts(v, pods, S.pod, `<span class="grow"></span><button class="link" data-act="podrefresh">check for new episodes</button></div>${podForm()}`);
+}
+
+/** The series given on the left, the chosen one's episodes on the right. */
+function showPodcasts(v, pods, at, head) {
+    const p = pods[at];
     LISTS.eps = p.eps;
     const unplayed = (x) => x.eps.filter((e) => !e.played).length;
-    v.innerHTML = `<div class="two"><section class="pane"><div class="pane-h">series <span class="n">${pods.length}</span><span class="grow"></span><button class="link" data-act="podrefresh">check for new episodes</button></div>${podForm()}
-    <div class="pane-b">${pods.map((x, i) => { const n = unplayed(x); return `<button class="pod-item${i === S.pod ? ' sel' : ''}" data-pod="${i}" data-ref="podcast:${esc(x.id)}">${img(x)}<span><b>${esc(x.title)}</b><span class="${n ? 'new' : ''}">${n ? `${n} unplayed` : plural(x.eps.length, 'episode')}</span></span></button>`; }).join('')}</div></section>
+    v.innerHTML = `<div class="two"><section class="pane"><div class="pane-h">series <span class="n">${pods.length}</span>${head}
+    <div class="pane-b">${pods.map((x, i) => { const n = unplayed(x); return `<button class="pod-item${i === at ? ' sel' : ''}" data-pod="${i}" data-ref="podcast:${esc(x.id)}">${img(x)}<span><b>${esc(x.title)}</b><span class="${n ? 'new' : ''}">${n ? `${n} unplayed` : plural(x.eps.length, 'episode')}</span></span></button>`; }).join('')}</div></section>
     <section class="pane"><div class="pod-head">${img(p)}<div><h2>${esc(p.title)}</h2>${p.by ? `<p class="by">${esc(p.by)}</p>` : ''}<p>${esc(p.desc)}</p></div></div>
     <div class="pane-h">episodes <span class="n">${p.eps.length}</span></div>
-    <div class="pane-b" data-list="eps">${p.eps.map((e) => `<div class="row ep" data-ref="episode:${esc(e.id)}" tabindex="0" title="${esc(e.summary || '')}"><span>${e.played ? '' : '<i class="dot" title="Not played"></i>'}</span><span class="title">${esc(e.title)}</span><span class="date">${dateLabel(e.date)}</span><span class="len">${epLength(e)}</span></div>`).join('') || '<p class="empty">This feed has no episodes yet.</p>'}</div></section></div>`;
+    <div class="pane-b" data-list="eps">${p.eps.map(epRow).join('') || '<p class="empty">This feed has no episodes yet.</p>'}</div></section></div>`;
 }
 
 // ─── settings ───────────────────────────────────────────────────────────────
@@ -784,8 +803,14 @@ function viewDevice(v) {
         v.innerHTML = '<p class="empty">No audiobooks</p>';
         return;
     }
+    const pods = M.podcasts.map((p) => ({ ...p, eps: p.eps.filter((e) => mine({ id: episodeFile(e) })) })).filter((p) => p.eps.length);
+    if (S.sub === 'podcasts') {
+        if (pods.length) return showPodcasts(v, pods, Math.max(0, pods.findIndex((p) => p.id === S.devPod)), '</div>');
+        v.innerHTML = '<p class="empty">No podcasts</p>';
+        return;
+    }
     const u = d.usb, conn = connOf(d);
-    const songs = deviceLib(d).songs.length, videos = M.videos.filter(mine).length;
+    const songs = deviceLib(d).songs.length, videos = M.videos.filter(mine).length, eps = pods.reduce((t, p) => t + p.eps.length, 0);
     let state = '';
     if (u?.scanning || d.wifi?.scanning) state = 'checking';
     else if (d.wifi?.queued) state = `${d.wifi.queued.toLocaleString()} waiting`;
@@ -797,19 +822,19 @@ function viewDevice(v) {
         <h1 class="dev-name">${esc(d.name)}</h1>
         <div class="dev-conn">${conn || 'not connected'}</div>
         <div class="dev-state"${u ? ` data-scanpct="${u.slot}"` : ''}>${esc(state)}</div>
-        <div class="dev-counts"><div><b>${songs.toLocaleString()}</b>${songs === 1 ? 'song' : 'songs'}</div><div><b>${videos.toLocaleString()}</b>${videos === 1 ? 'video' : 'videos'}</div><div><b>${books.length.toLocaleString()}</b>${books.length === 1 ? 'audiobook' : 'audiobooks'}</div></div>
+        <div class="dev-counts"><div><b>${songs.toLocaleString()}</b>${songs === 1 ? 'song' : 'songs'}</div><div><b>${videos.toLocaleString()}</b>${videos === 1 ? 'video' : 'videos'}</div><div><b>${books.length.toLocaleString()}</b>${books.length === 1 ? 'audiobook' : 'audiobooks'}</div><div><b>${eps.toLocaleString()}</b>${eps === 1 ? 'episode' : 'episodes'}</div></div>
         <div class="dev-acts">${u?.connected ? `<button class="link" data-devscan="${u.slot}"${u.scanning ? ' disabled' : ''}>rescan</button>` : d.wifi?.connected ? `<button class="link" data-wlscan="${esc(d.wifi.id)}"${d.wifi.scanning ? ' disabled' : ''}>rescan</button>` : ''}${u && !u.connected ? `<button class="link" data-devchoose="${u.slot}">change folder</button>` : ''}<button class="link" data-act="syncoptions">sync options</button></div>
       </div>
     </div>
     ${gauge(u?.total ? u : d.wifi?.space)}</div>`;
 }
 
-/** Total space used, split like the Zune gauge: music, videos, pictures, audiobooks, other files, free. */
+/** Total space used, split like the Zune gauge: music, videos, pictures, audiobooks, podcasts, other files, free. */
 function gauge(u) {
     if (!u?.total) return '';
-    const music = u.musicBytes || 0, video = u.videoBytes || 0, pics = u.pictureBytes || 0, books = u.bookBytes || 0, free = u.free || 0;
-    const other = Math.max(0, u.total - free - music - video - pics - books);
-    const parts = [['music', music, 'var(--accent)'], ['videos', video, 'var(--flame)'], ['pictures', pics, 'var(--zblue)'], ['audiobooks', books, 'var(--zgreen)'], ['other', other, 'var(--mute)'], ['free', free, 'var(--faint)']];
+    const music = u.musicBytes || 0, video = u.videoBytes || 0, pics = u.pictureBytes || 0, books = u.bookBytes || 0, pods = u.podcastBytes || 0, free = u.free || 0;
+    const other = Math.max(0, u.total - free - music - video - pics - books - pods);
+    const parts = [['music', music, 'var(--accent)'], ['videos', video, 'var(--flame)'], ['pictures', pics, 'var(--zblue)'], ['audiobooks', books, 'var(--zgreen)'], ['podcasts', pods, 'var(--zteal)'], ['other', other, 'var(--mute)'], ['free', free, 'var(--faint)']];
     const w = (n) => `${((n / u.total) * 100).toFixed(2)}%`;
     return `<div class="gauge"><div class="gauge-bar">${parts.map(([k, n, c]) => (n ? `<i style="width:${w(n)};background:${c}" title="${k}  ${bytes(n)}"></i>` : '')).join('')}</div>
     <div class="gauge-key">${parts.map(([k, n, c]) => `<span><i style="background:${c}"></i>${k} <b>${bytes(n)}</b></span>`).join('')}<span class="gauge-tot">${bytes(u.total)}</span></div></div>`;

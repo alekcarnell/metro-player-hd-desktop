@@ -20,6 +20,7 @@
   --flame:#f7941d;
   --zblue:#4891dc; /* Zune's WindowsPhoneBlue (STYLES.UIX) */
   --zgreen:#8cbf26; /* Windows Phone lime */
+  --zteal:#00aba9; /* Windows Phone teal */
   --danger:#d13438;
   --np:#000000;
   --ribbon-alpha:1;
@@ -519,7 +520,13 @@ button.pl-c:hover,.pl-c.on{color:var(--accent)}
 .pod-head h2{font:300 30px/1.1 var(--font);color:var(--ink);margin:0 0 4px;letter-spacing:-.02em}
 .pod-head p{margin:0;max-width:60ch;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .pod-head .by{color:var(--mute)}
-.ep{grid-template-columns:14px minmax(0,1fr) 100px 84px}
+.ep{grid-template-columns:14px minmax(0,1fr) 24px 16px 100px 84px}
+.dl{width:24px;height:24px;display:grid;place-items:center;font-size:15px;color:var(--mute);opacity:0;transition:opacity .12s}
+.row:hover .dl,.dl.on,.dl.busy,.dl:focus-visible{opacity:1}
+.dl.on{color:var(--ink-2)}
+button.dl:hover{color:var(--ink)}
+.dl.busy .all{stroke:var(--faint)}
+.dl.busy .got{stroke:var(--accent);transform:rotate(-90deg);transform-origin:center}
 .ep .dot{display:block;width:7px;height:7px;border-radius:50%;background:var(--accent)}
 .ep .date{color:var(--mute);font-variant-numeric:tabular-nums;white-space:nowrap}
 .ch{grid-template-columns:26px minmax(0,1fr) 64px}

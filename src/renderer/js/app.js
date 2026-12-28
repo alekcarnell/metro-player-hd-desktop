@@ -1,13 +1,13 @@
 // Metro Player renderer entry: chrome, navigation, menus, sync and boot.
 import { $, $$, esc, fmt, plural, setP, shuffle, rng, bytes, dateLabel } from './util.js';
 import { I } from './icons.js';
-import { M, get, artFor, itemsOf, djMix, buildLibrary, mergeLibrary, sentSnapshot, hasRecords, keptLibrary, useKept, buildPodcasts, findPlaylist, FAVORITES, bookPlace, markPlayed } from './model.js';
+import { M, get, artFor, itemsOf, djMix, buildLibrary, mergeLibrary, sentSnapshot, hasRecords, keptLibrary, useKept, buildPodcasts, findPlaylist, FAVORITES, bookPlace, markPlayed, episodeFile } from './model.js';
 import { S, store, place, freshNav, persist, saveSettings, normalizeStats, noteRecent } from './state.js';
 import { quickplayClick, quickplayKey } from './quickplay.js';
 import { ZI, EQ_FRAMES, eqBars, volumeLabel } from './transport.js';
 import * as player from './player.js';
 import { P, cur } from './player.js';
-import { LISTS, ACCENTS, renderView, markPlaying, markChapter, heart, onDevice, fillAlbums, fillSongs, fillGenres, fillPlaylist, sortPlaylist, inSongOrder, fillDeviceRows, fillWireless, fillUpdate, scanInfo, setSongWidth, setPlaylistsWidth, accentId, paintDevPic, refreshView, shownRef } from './views.js';
+import { LISTS, ACCENTS, renderView, markPlaying, markChapter, heart, onDevice, dlCell, fillAlbums, fillSongs, fillGenres, fillPlaylist, sortPlaylist, inSongOrder, fillDeviceRows, fillWireless, fillUpdate, scanInfo, setSongWidth, setPlaylistsWidth, accentId, paintDevPic, refreshView, shownRef } from './views.js';
 import { updateNP, renderMix, buildMosaic } from './nowplaying.js';
 import { startAurora } from './aurora.js';
 import { codeKey, keptPointer, readKept, writeKept } from './libcache.js';
@@ -23,7 +23,7 @@ import { selectRow, selectAll, clearSelection, inSelection, refOf, placesOf, pla
 
 const metro = window.metro;
 const slotName = (key) => devOf(key)?.name || 'device';
-const SUBS = { quickplay: [], collection: ['music', 'videos', 'pictures', 'audiobooks', 'podcasts'], device: ['summary', 'music', 'videos', 'audiobooks'], social: [], settings: ['software', 'device'], search: [] };
+const SUBS = { quickplay: [], collection: ['music', 'videos', 'pictures', 'audiobooks', 'podcasts'], device: ['summary', 'music', 'videos', 'audiobooks', 'podcasts'], social: [], settings: ['software', 'device'], search: [] };
 const nav = [];
 
 // ─── status line (bottom-left, under the sync icons) ───────────────────────
@@ -340,6 +340,7 @@ function setRating(id, value) {
 /** The device page's music, where rows, albums and playlists stand for what's on that device. */
 const inDeviceMusic = () => S.pivot === 'device' && S.sub === 'music';
 const inDeviceBooks = () => S.pivot === 'device' && S.sub === 'audiobooks';
+const inDevicePods = () => S.pivot === 'device' && S.sub === 'podcasts';
 const inPlaylists = () => S.pivot === 'collection' && S.sub === 'music' && S.mview === 'playlists' && !S.search;
 
 /** Shows a playlist (or the playlists, for null) in collection › music › playlists. */
@@ -381,14 +382,21 @@ function noteSync(key, s) {
 }
 
 /**
- * Copies songs, videos, pictures and audiobooks to a device: over USB when its folder is there, else into its Wi-Fi
- * queue when it's a paired phone. key: a device key (see devlist.js).
+ * Copies songs, videos, pictures, audiobooks and episodes to a device: over USB when its folder is there, else into its
+ * Wi-Fi queue when it's a paired phone. Episodes that aren't downloaded yet are first. key: a device key (see devlist.js).
  */
 async function syncTo(key, items, playlists = []) {
     const ids = items.filter((i) => ['song', 'video', 'picture', 'part'].includes(i.kind)).map((i) => i.id);
-    if (!ids.length && !playlists.length) { status('Only songs, videos, pictures and audiobooks can be synced.'); return; }
+    const eps = items.filter((i) => i.kind === 'episode' && !i.video);
+    if (!ids.length && !eps.length && !playlists.length) { status('Only songs, videos, pictures, audiobooks and podcasts can be synced.'); return; }
+    if (!devOf(key)) return openDevice(key);
+    if (eps.length) {
+        const files = (await Promise.all(eps.map((e) => episodeFile(e) || download(e)))).filter(Boolean);
+        if (!files.length) return; // download() said why
+        ids.push(...files);
+    }
     const d = devOf(key);
-    if (!d) return openDevice(key);
+    if (!d) return;
     if (d.wifi && !d.usb?.connected) return queueToPhone(d, ids, playlists);
     const slot = d.usb.slot;
     syncing.add(key);
@@ -404,6 +412,40 @@ async function syncTo(key, items, playlists = []) {
     status(r.error || `sync complete  ·  ${plural(r.copied, 'file')} copied${extra}`, { hold: 9000 });
     if (!r.error) sound('sync');
     loadDevices();
+}
+
+/** Saves an episode as a file. Resolves to its id in the collection, or null when it didn't work out. */
+async function download(e) {
+    const r = await metro.downloadEpisode(e.pod.id, e.id);
+    if (r.ok) return r.id;
+    if (!r.canceled) status(r.error, { hold: 10000 });
+    return null;
+}
+
+const paintDownload = (id) => $$(`[data-dl="${CSS.escape(id)}"]`).forEach((el) => {
+    const e = get(id), held = document.activeElement === el;
+    if (e) el.outerHTML = dlCell(e);
+    if (held) $(`button[data-dl="${CSS.escape(id)}"]`)?.focus({ focusVisible: false });
+});
+metro.on('podcast:progress', (p) => {
+    if (p.finished) delete S.downloads[p.id];
+    else S.downloads[p.id] = { done: p.done, total: p.total };
+    paintDownload(p.id);
+});
+metro.on('libraries:changed', (lib) => {
+    store.libraries = lib;
+    if (inSettings('software', 'collection')) refreshView();
+});
+
+/** Asks, then deletes an episode from the device being shown. */
+function deleteEpisodeFromDevice(e) {
+    const d = devOf(S.dev), id = e && episodeFile(e);
+    if (!d || !connOf(d) || !S.synced[id]?.includes(d.key)) return;
+    openDeviceDeleteDialog(`"${e.title}"`, d.name, async () => {
+        status(`Deleting from ${d.name}…`, { hold: 0 });
+        const r = await metro.deleteFromDevice(d.key, [id]);
+        status(!r.ok ? r.error : r.failed ? `${e.title} couldn’t be deleted` : `${e.title} deleted from ${d.name}`, { hold: 9000 });
+    });
 }
 
 /** Asks, then deletes songs from the device being shown. */
@@ -696,8 +738,15 @@ function openMenu(x, y, ref, el = null) {
         items.push('-', ['View in collection', 'plview'], '-', ['Show in Mixview', `mix:${o.artist.id}`], ['Start Smart DJ', `dj:${o.artist.id}`], '-', ['Show in Folder', 'show']);
     } else {
         items.push(['Play', 'play'], ['Add to Now Playing', 'queue']);
+        if (kind === 'episode') {
+            const here = episodeFile(o);
+            items.push([o.played ? 'Mark as Unplayed' : 'Mark as Played', `played:${o.played ? 0 : 1}`], '-');
+            if (!o.video) items.push(...syncItems().filter(([, act]) => !inDevicePods() || act !== `sync:${S.dev}`));
+            if (inDevicePods() && connOf(devOf(S.dev))) items.push([`Delete from ${devOf(S.dev).name}`, 'devdel']);
+            if (!o.local && !o.video) items.push('-', S.downloads[id] ? ['Stop Download', 'dl'] : here ? ['Delete Download', 'dldel'] : ['Download', 'dl']);
+            if (here) items.push(['Show in Folder', `showpart:${here}`]);
+        }
         if (kind === 'album' || kind === 'artist') items.push([store.pins.includes(ref) ? 'Remove from Quickplay' : 'Pin to Quickplay', 'pin']);
-        if (kind === 'episode') items.push([o.played ? 'Mark as Unplayed' : 'Mark as Played', `played:${o.played ? 0 : 1}`]);
         if (kind !== 'episode') {
             sep();
             items.push(...syncItems());
@@ -760,7 +809,12 @@ async function doMenu(act, ref) {
     case 'plview': { const s = get(id); return s && viewInCollection(s); }
     case 'plrename': return renamePlaylist(id);
     case 'pldedupe': return removeDuplicates(id);
-    case 'devdel': return ref.startsWith('book:') ? deleteBookFromDevice(get(id)) : deleteFromDevice(id.split(','));
+    case 'devdel': return ref.startsWith('book:') ? deleteBookFromDevice(get(id)) : ref.startsWith('episode:') ? deleteEpisodeFromDevice(get(id)) : deleteFromDevice(id.split(','));
+    case 'dl': return toggleDownload(get(id));
+    case 'dldel': {
+        const e = get(id), r = await metro.deleteDownload(e.pod.id, e.id);
+        return r.ok ? undefined : status(r.error, { hold: 9000 });
+    }
     case 'pldel': return openDeleteDialog(id);
     case 'rate': return setRating(id, (store.ratings[id] || 0) === Number(arg) ? 0 : Number(arg));
     case 'mix': S.mixFocus = arg; openNP('mix'); if (S.npMode === 'mix') renderMix(); return;
@@ -792,6 +846,11 @@ async function doMenu(act, ref) {
     }
     default:
     }
+}
+
+function toggleDownload(e) {
+    if (S.downloads[e.id]) metro.stopDownload(e.pod.id, e.id);
+    else if (!e.file) download(e);
 }
 
 function podRefreshDone(r) {
@@ -994,6 +1053,7 @@ document.addEventListener('click', async (e) => {
     let el;
     if ((el = t.closest('[data-menu]'))) return doMenu(el.dataset.menu, $('#menu').dataset.ref);
     if (quickplayClick(e, { play: (ref) => { playRef(ref); openNP('mosaic'); }, dj: smartDJ, goCollection: () => go({ pivot: 'collection', sub: 'music', search: '', np: false }) })) return;
+    if ((el = t.closest('button[data-dl]'))) return toggleDownload(get(el.dataset.dl));
     if ((el = t.closest('[data-heart]'))) {
         const id = el.dataset.heart, r = store.ratings[id] || 0;
         return setRating(id, r === 0 ? 1 : r === 1 ? -1 : 0);
@@ -1119,7 +1179,10 @@ document.addEventListener('click', async (e) => {
     if ((el = t.closest('[data-vfolder]'))) { S.vfolder = el.dataset.vfolder; return renderView(); }
     if ((el = t.closest('[data-folder]'))) { S.folder = Number(el.dataset.folder); return renderView(); }
     if ((el = t.closest('[data-pic]'))) return openLightbox(Number(el.dataset.pic));
-    if ((el = t.closest('[data-pod]'))) { S.pod = Number(el.dataset.pod); return renderView(); }
+    if ((el = t.closest('[data-pod]'))) {
+        if (inDevicePods()) S.devPod = el.dataset.ref.slice('podcast:'.length); else S.pod = Number(el.dataset.pod);
+        return renderView();
+    }
     if ((el = t.closest('[data-book]'))) { S.book = el.dataset.book; return renderView(); }
     if ((el = t.closest('.row[data-chapter]'))) return selectRow(el);
     if ((el = t.closest('[data-spane]'))) { S.spane = el.dataset.spane; return renderView(); }
@@ -1205,7 +1268,7 @@ document.addEventListener('dblclick', (e) => {
     const ch = e.target.closest('.row[data-chapter]');
     if (ch) return playChapter(get(S.book), Number(ch.dataset.chapter));
     const el = e.target.closest('.row[data-ref],.tile[data-ref],.hist[data-ref],.rank[data-ref],.pl-item[data-ref],#genreList [data-ref]');
-    if (!el || e.target.closest('[data-heart],[data-play]')) return;
+    if (!el || e.target.closest('[data-heart],[data-play],button[data-dl]')) return;
     if (el.classList.contains('row')) playFromRow(el); else playRef(shownRef(el.dataset.ref));
 });
 
@@ -1326,6 +1389,7 @@ document.addEventListener('keydown', (e) => {
     const typing = t.closest?.('input,select,textarea');
     if (e.key === 'Delete' && !typing && !dialogOpen() && $('#menu').hidden && inDeviceMusic() && !S.np) return deleteFromDevice(selectedIn('device'));
     if (e.key === 'Delete' && !typing && !dialogOpen() && $('#menu').hidden && inDeviceBooks() && !S.np) return deleteBookFromDevice(get(S.book));
+    if (e.key === 'Delete' && !typing && !dialogOpen() && $('#menu').hidden && inDevicePods() && !S.np) return deleteEpisodeFromDevice(get($('.view .row.ep.sel')?.dataset.ref.slice('episode:'.length)));
     if (e.key === 'Escape') {
         if (closeDialog()) return;
         if (!$('#menu').hidden) return closeMenu();
@@ -1654,7 +1718,7 @@ async function startLibrary(msg, keptP) {
 document.addEventListener('focusout', () => setTimeout(applyPendingLibrary, 0));
 metro.on('podcasts:changed', (list) => {
     buildPodcasts(list);
-    if (S.pivot === 'collection' && S.sub === 'podcasts' && !document.activeElement?.closest?.('#podForm')) refreshView();
+    if (((S.pivot === 'collection' && S.sub === 'podcasts') || inDevicePods()) && !dragging && !document.activeElement?.closest?.('#podForm')) refreshView();
 });
 metro.on('win:compact', (on) => {
     if (on === S.compact) return;
@@ -1702,6 +1766,7 @@ async function boot() {
     for (const p of store.playlists) if (!Number.isFinite(p.modified)) p.modified = 0;
     store.stats = normalizeStats(store.stats);
     setSynced(data.synced);
+    for (const d of data.downloads) S.downloads[d.id] = { done: d.done, total: d.total };
     await startLibrary(data.library, keptP);
     buildPodcasts(data.podcasts);
     S.scanning = data.library.scanning;

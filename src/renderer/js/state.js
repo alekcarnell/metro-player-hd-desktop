@@ -6,12 +6,13 @@ export function freshNav() { return { mview: 'artists', artist: null, album: nul
 export const S = {
     pivot: 'collection', sub: 'music', artist: null, album: null,
     np: false, npMode: 'mosaic', mixFocus: null, compact: false, search: '',
-    spane: 'collection', vfolder: 'all', folder: 0, pod: 0, book: null,
+    spane: 'collection', vfolder: 'all', folder: 0, pod: 0, devPod: null, book: null,
     scanning: false, scanText: '',
     synced: {}, // song id -> device keys it has been copied to ('device', 'phone', 'wifi:<phone id>')
     devs: [], dev: null, // every device (see devlist.js), and the one the device pivot shows
     devPls: {}, // device key -> the playlists on it, [{ id, name, ids: [song ids] or null when they aren't known }]
     dnav: freshNav(), // the device page's own music view and selection, like the collection's below
+    downloads: {}, // episode id -> { done, total } in bytes while it downloads; total null when not known
     syncs: {}, // device key -> { done, total, id } for each running sync; id: the file last copied
     mview: 'artists', genre: null, playlist: null, plSort: null, // music view (ARTISTS … PLAYLISTS) and its selection
 };

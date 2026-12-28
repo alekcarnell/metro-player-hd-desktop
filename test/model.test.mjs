@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 globalThis.addEventListener ??= () => {};
 globalThis.localStorage ??= { getItem: () => null, setItem() {} };
 globalThis.metro ??= new Proxy({}, { get: () => () => {} });
-const { M, buildLibrary, albumFolder, albumTitle, discFromFolder, related, genresOf, djMix, deviceLibrary } = await import('../src/renderer/js/model.js');
+const { M, buildLibrary, albumFolder, albumTitle, discFromFolder, related, genreNames, genresOf, djMix, deviceLibrary } = await import('../src/renderer/js/model.js');
 
 const NAS = '/run/user/1000/gvfs/smb-share:server=nas,share=media/Music';
 let next = 0;
@@ -122,6 +122,28 @@ test('folder helpers', () => {
     assert.equal(albumTitle('Amplified Disc 2'), 'Amplified');
     assert.equal(albumTitle('Record (CD1)'), 'Record');
     assert.equal(albumTitle('Discovery'), 'Discovery');
+});
+
+test('a song is in every genre its tag names', () => {
+    assert.deepEqual(genreNames('Rock / Pop'), ['Rock', 'Pop']);
+    assert.deepEqual(genreNames('Heavy Metal | Folk Metal'), ['Heavy Metal', 'Folk Metal']);
+    assert.deepEqual(genreNames('Alternative, IDM;Hip-Hop\\R&B'), ['Alternative', 'IDM', 'Hip-Hop', 'R&B']);
+    assert.deepEqual(genreNames('Pop/pop/'), ['Pop']);
+    assert.deepEqual(genreNames(' , '), []);
+    assert.deepEqual(genreNames(null), []);
+
+    build([
+        track('/music/A', 'Both', { genre: 'Rock / pop' }),
+        track('/music/A', 'Only', { genre: 'Pop', trackNo: 2 }),
+        track('/music/A', 'Again', { genre: 'Pop', trackNo: 3 }),
+        track('/music/B', 'Junk', { genre: ',' }),
+        track('/music/B', 'None', { trackNo: 2 }),
+    ]);
+    // Named as it's most often spelled, with songs that have no genre last.
+    assert.deepEqual(M.genres.map((g) => [g.name, g.songs.map((s) => s.title), g.albums.length]), [
+        ['Pop', ['Both', 'Only', 'Again'], 1], ['Rock', ['Both'], 1], ['Unknown Genre', ['Junk', 'None'], 1],
+    ]);
+    assert.deepEqual(M.songs[0].genres.map((g) => g.name), ['Rock', 'Pop']);
 });
 
 test('genre tags are split and spelled one way', () => {

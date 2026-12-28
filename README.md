@@ -46,7 +46,9 @@ The icon is drawn in `build/icon.svg`; the PNGs beside it are rendered from it.
 
 - **Collection:** artists, albums and songs from tags (music-metadata), falling
   back to `Artist/Album/01 Title.ext` folder names. Embedded art, or
-  `cover.jpg` / `folder.jpg` beside the files. Videos get a poster frame
+  `cover.jpg` / `folder.jpg` beside the files (for a file loose in the library's
+  own folder, a picture with the same name). A cover added later is found on the
+  next scan. Videos get a poster frame
   captured on first sight; pictures get cached thumbnails. Folders are
   watched for changes, except network shares (SMB, NFS, GNOME network
   mounts), where the server's changes can't be seen; rescan those instead.
@@ -59,18 +61,24 @@ The icon is drawn in `build/icon.svg`; the PNGs beside it are rendered from it.
 - **Quickplay:** smart DJ, pins, new albums, history. Smart DJ skips songs
   rated *I don't like it*.
 - **Podcasts:** subscribe by feed URL, episodes stream through the main
-  process, resume where you stopped.
+  process, resume where you stopped. An episode can be downloaded, and is then
+  played from the file and can be synced. Downloads are ordinary files, in
+  `<podcasts folder>/<series>/<date> <title>.mp3`; without a podcasts folder set,
+  the first download makes `~/Podcasts` and uses that.
 - **Sync:** point "my player" or "my phone" at any folder (USB drive, SD card,
   a phone mounted as storage) and drag music onto the icon to copy it into
   `Music/Artist/Album`. Pictures (or a whole picture folder) go into
-  `Pictures/<folder>`, audiobooks into `Audiobooks/<folder>` and videos into
-  `Videos`. On an Android phone these are the phone's own `Pictures`,
-  `Audiobooks` and `Movies` folders, also when you point at its `Music` folder.
+  `Pictures/<folder>`, audiobooks into `Audiobooks/<folder>`, podcast episodes
+  into `Podcasts/<series>` and videos into `Videos`. On an Android phone these are
+  the phone's own `Pictures`, `Audiobooks`, `Podcasts` and `Movies` folders, also
+  when you point at its `Music` folder. An audiobook's or podcast's cover goes along
+  as `folder.jpg`; over Wi-Fi the phone's app keeps it. An episode that isn't
+  downloaded yet is downloaded first.
   The disc icon builds a burn list that saves as an M3U
   playlist; the app doesn't burn discs itself.
   The device page's music shows the collection's artists, albums, songs and
   playlists that are on the device, and deletes songs from it (right-click or
-  Delete); audiobooks there work the same way. Over Wi-Fi the
+  Delete); audiobooks and podcasts there work the same way. Over Wi-Fi the
   phone deletes them, and Android asks on the phone first for songs Metro
   Player didn't put there.
 - **Wireless sync (in progress):** settings, devices, wireless sync turns on
@@ -101,7 +109,8 @@ The icon is drawn in `build/icon.svg`; the PNGs beside it are rendered from it.
 src/main/       main process
   main.js         window, app:// and media:// protocols, IPC
   library.js      folder scan, tags, art cache, watch
-  podcasts.js     RSS feeds
+  podcasts.js     RSS feeds, and which episodes are on this computer
+  downloads.js    downloading episodes
   devices.js      sync targets
   paths.js        path, range and file-type helpers
   netguard.js     which network addresses are private
@@ -128,7 +137,8 @@ network requests, and the main process takes calls from the app's own page only.
 
 A podcast feed from the internet can't send requests to this computer or the
 home network (`src/main/netguard.js`); a feed that is on the home network can.
-Feeds and artwork are cut off at a size limit. Wireless sync answers devices on
+Feeds, artwork and downloaded episodes are cut off at a size limit, and only audio is
+saved as an episode, under a name made safe for the disk. Wireless sync answers devices on
 this computer's own networks only; how pairing works is at the top of
 `src/main/wireless.js`. Packaged builds turn off Electron's ways of running other
 code as the app (`electronFuses` in `electron-builder.yml`).
@@ -139,7 +149,6 @@ The packages aren't signed, so what vouches for an update is the GitHub account 
 ## Not done yet
 
 - Editing tags, deleting files from the collection.
-- Downloading podcast episodes for offline listening.
 
 ## License
 

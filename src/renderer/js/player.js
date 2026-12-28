@@ -3,7 +3,7 @@
 // the saved session and the OS media controls (MPRIS / SMTC via mediaSession).
 import { store, persist, normalizeStats, noteRecent } from './state.js';
 import { shuffle, dayKey } from './util.js';
-import { artFor, chapterAt, markPlayed } from './model.js';
+import { artFor, chapterAt, markPlayed, get } from './model.js';
 
 export const P = { queue: [], qi: -1, playing: false, shuffle: false, repeat: false, dj: null, pos: 0, len: 0, muted: false };
 
@@ -112,7 +112,7 @@ function load(autoplay = true, startAt = 0) {
     stopOthers(c ? m : null);
     if (!c) { P.playing = false; emit('track'); emit('state'); return; }
     m.pause();
-    m.src = c.src;
+    m.src = (c.kind === 'episode' && get(c.id)?.src) || c.src; // it may have been downloaded since it was queued
     applySpeed(m, c);
     P.pos = startAt || 0;
     P.len = c.len || 0;

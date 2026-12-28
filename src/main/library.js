@@ -22,7 +22,7 @@ const DISC_DIR_RE = /^(cd|dis[ck]|dvd|bonus|extras?|side)\b|\b(cd|dis[ck])\s*\d+
 // Scans that are never the front cover.
 const NOT_FRONT_RE = /\b(back|rear|tray|inlay|inside|inner|spine|matrix)\b/i;
 // Bump when the art lookup learns new places to look: songs left without art are checked again.
-const ART_LOOKUP = 2;
+const ART_LOOKUP = 3;
 const ART_TAG_LOOKS = 30; // songs read for an embedded picture per folder by the art check
 const ART_CHECK_DELAY_MS = 20 * 1000; // the art check starts this long after opening
 const IMG_EXT = { 'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' };
@@ -45,7 +45,7 @@ const MAX_WATCHED_DIRS = 5000;
 // Ceph, 9P). inotify doesn't see changes made on the server, so watching them
 // costs a lot and catches almost nothing.
 const NETWORK_FS = new Set([0xFF534D42, 0xFE534D42, 0x517B, 0x6969, 0x5346414F, 0x00C36400, 0x01021997]);
-const INDEX_VERSION = 2;
+const INDEX_VERSION = 3;
 const WALK_PARALLEL = 16; // folder and file requests in flight at once while walking
 const READ_PARALLEL = 4; // files having their tags read at once
 const PUBLISH_MS = 3000; // how often a running scan shows what it has read so far
@@ -205,7 +205,8 @@ async function isNetworkFolder(dir) {
 
 /**
  * Collects media files into ctx.found and every readable folder into ctx.dirs, and records
- * each folder's listing in ctx.next ({ dir: { mtime, subdirs, files } }).
+ * each folder's listing in ctx.next ({ dir: { mtime, subdirs, files } }). Folders listed before
+ * that have changed since go in ctx.changed.
  *
  * A quick walk (ctx.quick) trusts ctx.cache for any folder whose modified time hasn't changed:
  * adding, removing or renaming a file changes it, so the saved listing is still right, and the
@@ -230,6 +231,7 @@ async function walk(root, dir, ctx, depth = 0) {
         let entries;
         try { entries = await ctx.io(() => fsp.readdir(dir, { withFileTypes: true })); } catch (err) { unreachable(ctx, dir, root, err); return; }
         listing = { mtime: st.mtimeMs, subdirs: [], files: [] };
+        if (cached && (cached.mtime !== st.mtimeMs || ctx.dirty?.has(dir))) ctx.changed?.add(dir);
         for (const e of entries) {
             if (e.name.startsWith('.')) continue;
             // Symlinks are skipped on purpose: they can loop back into the tree.
@@ -272,6 +274,9 @@ function unreachable(ctx, dir, root, err) {
 }
 
 const under = (p, dirs) => dirs.some((d) => p === d || p.startsWith(d + path.sep));
+
+/** The deepest of these folders that dir is or is in. */
+const deepest = (dir, folders) => folders.filter((r) => under(dir, [r])).sort((a, b) => b.length - a.length)[0];
 
 /**
  * A fingerprint of the code that decides what goes to the window (this file reads the tags and
@@ -320,10 +325,12 @@ class Library extends EventEmitter {
         // Each folder's listing from the last walk, for quick scans. Kept apart from library.json,
         // which is rewritten far more often.
         this.dirStore = new JsonStore(path.join(dataDir, 'library-dirs.json'), { dirs: {} });
-        if ((this.store.data.version || 1) < INDEX_VERSION) {
+        const version = this.store.data.version || 1;
+        if (version < INDEX_VERSION) {
             // Version 2 reads music-metadata 13's renamed tag fields (genre, track and disc numbers,
             // album artist). Mark everything stale so the next scan re-reads tags; date added is kept.
-            for (const rec of Object.values(this.store.data.items)) rec.mtime = -1;
+            if (version < 2) for (const rec of Object.values(this.store.data.items)) rec.mtime = -1;
+            else this.rereadSharedArt();
             this.store.data.version = INDEX_VERSION;
         }
         this.byId = new Map();
@@ -336,6 +343,7 @@ class Library extends EventEmitter {
         this.dirs = new Map(); // root -> every folder found under it on the last scan
         this.thumbLimit = limiter(3);
         this.publishMs = PUBLISH_MS;
+        this.addedNow = new Set(); // files put in by add() while a scan runs, which may have passed their folder already
         this.holds = 0;
         this.gate = null; // a promise while held: the scan waits on it before each request
         this.reclassify();
@@ -355,15 +363,28 @@ class Library extends EventEmitter {
      */
     bookDirFor(p) {
         const dir = path.dirname(p);
-        const holding = (roots) => roots.filter((r) => under(dir, [r])).sort((a, b) => b.length - a.length)[0];
+        const holding = (roots) => deepest(dir, roots);
         let base = holding(this.getBookFolders());
         for (let d = dir; !base && d !== path.dirname(d); d = path.dirname(d)) if (BOOK_DIR_RE.test(path.basename(d))) base = d;
         base ||= holding(this.getFolders());
         return base ? path.relative(base, dir) : path.basename(dir);
     }
 
-    /** A record as sync needs it: an audiobook file's also says which folders it's in (bookDir). */
-    forSync(p, rec) { return rec.kind === 'book' ? { ...rec, bookDir: this.bookDirFor(p) } : rec; }
+    /** The folders a podcast episode is in, below the podcasts folder holding it: usually its series' name. */
+    podcastDirFor(p) {
+        const dir = path.dirname(p);
+        return path.relative(deepest(dir, this.getLibraries().podcasts) || dir, dir);
+    }
+
+    /**
+     * A record as sync needs it. Audiobook files and podcast episodes also say which folders they're in
+     * (subdir); an episode's kind is 'podcast' (it's kept as a track: only its folder makes it one).
+     */
+    forSync(p, rec) {
+        if (rec.kind !== 'track' && rec.kind !== 'book') return rec;
+        if (this.audioType(p) === 'podcasts') return { ...rec, kind: 'podcast', subdir: this.podcastDirFor(p) };
+        return rec.kind === 'book' ? { ...rec, subdir: this.bookDirFor(p) } : rec;
+    }
 
     /** 'music', 'podcasts' or 'audiobooks' for an audio file, by the library folder holding it; null without libraries. */
     audioType(p) {
@@ -387,6 +408,22 @@ class Library extends EventEmitter {
             if ((rec.kind === 'book') !== (place(p, rec).list === 'books') && rec.mtime !== -1) { rec.mtime = -1; n++; }
         }
         return n;
+    }
+
+    /**
+     * Before version 3, files loose in a library folder were given each other's art, as an album's
+     * songs are. Marks the ones sharing a picture to be read again by the next scan.
+     */
+    rereadSharedArt() {
+        const loose = new Map(), first = new Map();
+        for (const [p, rec] of Object.entries(this.store.data.items)) {
+            if (!rec.art || (rec.kind !== 'track' && rec.kind !== 'book')) continue;
+            const dir = path.dirname(p);
+            if (!loose.has(dir)) loose.set(dir, this.isLoose(dir));
+            if (!loose.get(dir)) continue;
+            const key = `${dir}|${rec.art}`, other = first.get(key);
+            if (other) rec.mtime = other.mtime = -1; else first.set(key, rec);
+        }
     }
 
     reindex() {
@@ -602,9 +639,10 @@ class Library extends EventEmitter {
     async runScan({ full = true, roots: only = null, gentle = false } = {}) {
         const items = this.store.data.items;
         const found = new Map();
+        this.addedNow.clear();
         const dirs = new Map(this.dirs);
         const failed = [];
-        const seen = new Set();
+        const seen = new Set(), changed = new Set();
         const limit = limiter(gentle ? GENTLE_WALK_PARALLEL : WALK_PARALLEL);
         // The hold is checked when a request is about to run, not when it's queued: a big walk
         // queues thousands at once, and those mustn't slip past a hold that starts later.
@@ -674,7 +712,7 @@ class Library extends EventEmitter {
                 const list = [];
                 await walk(root, root, {
                     allow: this.getLibraries ? (p, kind) => this.allows(p, kind) : null,
-                    found, dirs: list, onFile, onDir: () => tick(), io, next: cache, seen, dirty, failed,
+                    found, dirs: list, onFile, onDir: () => tick(), io, next: cache, seen, changed, dirty, failed,
                     quick: !full, cache, items,
                 });
                 dirs.set(root, list);
@@ -690,11 +728,12 @@ class Library extends EventEmitter {
         }
         for (const r of dirs.keys()) if (!all.includes(r)) dirs.delete(r);
         this.dirs = dirs;
+        const lookAgain = this.artMayBeIn(changed);
 
         // Only now is it known what's gone: files under a walked folder that weren't found, and
         // files under a folder no longer in the collection. Folders that couldn't be read keep theirs.
         let removed = 0;
-        const gone = (p) => (under(p, roots) ? !found.has(p) : !under(p, all)) && !under(p, failed);
+        const gone = (p) => (under(p, roots) ? !found.has(p) : !under(p, all)) && !under(p, failed) && !this.addedNow.has(p);
         for (const p of Object.keys(items)) if (gone(p)) { delete items[p]; removed++; }
         for (const d of Object.keys(cache)) if (!seen.has(d) && (under(d, roots) || !under(d, all)) && !under(d, failed)) delete cache[d];
 
@@ -706,7 +745,7 @@ class Library extends EventEmitter {
         this.reindex();
         // library.json is large (tens of MB for a big collection), so it's only rewritten when
         // something in it changed. The folder listings are saved every time: their dates move.
-        if (total || removed || !only) this.store.save();
+        if (total || removed || lookAgain || !only) this.store.save();
         this.dirStore.save();
         this.emit('progress', { done, total, found: found.size, finished: true });
         if (total || removed) this.emit('changed');
@@ -714,11 +753,39 @@ class Library extends EventEmitter {
         if (this.watchEnabled) this.applyWatchers().catch((err) => console.warn('[library] watch failed:', err.message));
     }
 
+    /** Puts one audio file in the collection straight away. Returns its id, or null when it's outside the library's folders. */
+    async add(p) {
+        const root = deepest(path.dirname(p), this.getFolders());
+        if (!root || !this.allows(p, 'audio')) return null;
+        const old = this.store.data.items[p];
+        const stat = await fsp.stat(p);
+        if (!old || old.mtime !== stat.mtimeMs || old.size !== stat.size) {
+            const rec = await this.readItem(await import('music-metadata'), p, { root, kind: 'audio', stat }, old?.added ?? Date.now(), new Map(), old);
+            this.store.data.items[p] = rec;
+            this.byId.set(rec.id, { path: p, rec });
+            this.store.save();
+        }
+        this.addedNow.add(p);
+        this.emit('changed');
+        return idFor(p);
+    }
+
+    /** Takes a file that was just deleted out of the collection. */
+    drop(p) {
+        if (!this.store.data.items[p]) return;
+        delete this.store.data.items[p];
+        this.addedNow.delete(p);
+        this.byId.delete(idFor(p));
+        this.store.save();
+        this.emit('changed');
+    }
+
     async readItem(mm, p, f, added, dirArt, old) {
         const { stat, root, kind } = f;
         if (kind === 'audio') {
             const dir = path.dirname(p);
-            let art = dirArt.get(dir);
+            const loose = this.isLoose(dir);
+            let art = loose ? null : dirArt.get(dir);
             let meta = { common: {}, format: {} };
             // MP4 chapters are only read for files that look like books: it's an extra look through the file.
             const bookish = this.isBook(p);
@@ -730,8 +797,9 @@ class Library extends EventEmitter {
                 const pic = frontCover(meta.common.picture);
                 const own = pic ? await this.saveArt(Buffer.from(pic.data), pic.format) : null;
                 if (own) art = own;
+                else if (loose) art = await this.looseCover(p, dirArt);
                 else if (art === undefined) art = await this.folderCover(dir);
-                if (art || !dirArt.has(dir)) dirArt.set(dir, art);
+                if (!loose && (art || !dirArt.has(dir))) dirArt.set(dir, art);
             }
             const rec = trackRecord({ file: p, root, stat, common: meta.common, format: meta.format, added, art });
             if (!rec.art) rec.artTry = ART_LOOKUP;
@@ -788,34 +856,83 @@ class Library extends EventEmitter {
                 const n = pickCover(inner, folder);
                 if (n) hit = path.join(d, sub.name, n);
             }
-            if (!hit) continue;
-            try {
-                const st = await fsp.stat(hit);
-                if (!st.isFile() || st.size > MAX_ART_BYTES) continue; // not a pipe, or too big to keep anyway
-                const ext = path.extname(hit).toLowerCase();
-                const art = await this.saveArt(await fsp.readFile(hit),
-                    ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'image/jpeg');
-                if (art) return art;
-            } catch { /* unreadable: look further */ }
+            const art = hit && await this.artFromFile(hit);
+            if (art) return art;
         }
         return null;
+    }
+
+    /** Keeps an image file as art; null when it's too big or can't be read. */
+    async artFromFile(file) {
+        try {
+            const st = await fsp.stat(file);
+            if (!st.isFile() || st.size > MAX_ART_BYTES) return null; // not a pipe, or too big to keep anyway
+            const ext = path.extname(file).toLowerCase();
+            return await this.saveArt(await fsp.readFile(file),
+                ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'image/jpeg');
+        } catch { return null; }
+    }
+
+    /**
+     * Whether files right in this folder have nothing to do with each other: it's one of the
+     * library's own folders (or an audiobook folder), not an album's, a book's or a series'.
+     */
+    isLoose(dir) {
+        return BOOK_DIR_RE.test(path.basename(dir)) || this.getFolders().includes(dir) || this.getBookFolders().includes(dir);
+    }
+
+    /**
+     * Art kept as an image file for a file loose in a library folder: one with the file's own name
+     * ("Emma.jpg" beside "Emma.m4b"), or the folder's cover.jpg. Any other image there is something
+     * else's. listings: folders listed already, { dir: promise of its names }.
+     */
+    async looseCover(p, listings) {
+        const dir = path.dirname(p);
+        if (!listings.has(dir)) listings.set(dir, fsp.readdir(dir).catch(() => []));
+        const names = (await listings.get(dir)).filter((n) => ART_FILE_RE.test(n));
+        const base = path.parse(p).name;
+        const hit = names.find((n) => path.parse(n).name === base) || names.find((n) => coverRank(n) === 0);
+        return hit ? this.artFromFile(path.join(dir, hit)) : null;
+    }
+
+    /**
+     * After folders changed: files without art that were looked at before are looked at again, since a
+     * cover may have been put beside them (in their folder, its Scans folder, or above a disc folder).
+     * The art check does the looking when the scan ends. Returns how many.
+     */
+    artMayBeIn(changed) {
+        if (!changed.size) return 0;
+        const near = new Set(changed);
+        for (const d of changed) if (ART_SUBDIR_RE.test(path.basename(d))) near.add(path.dirname(d));
+        let n = 0;
+        for (const [p, rec] of Object.entries(this.store.data.items)) {
+            if (rec.art || rec.artTry === undefined) continue;
+            const dir = path.dirname(p);
+            if (!near.has(dir) && !(DISC_DIR_RE.test(path.basename(dir)) && near.has(path.dirname(dir)))) continue;
+            delete rec.artTry;
+            n++;
+        }
+        return n;
     }
 
     /**
      * Looks again for art for songs that have none and were last looked at by an older version
      * of the lookup (or before the art check existed), so a better lookup reaches songs already
-     * in the collection without re-reading every file. One folder at a time; it stops when a
+     * in the collection without re-reading every file, or whose folder has changed since (see
+     * artMayBeIn). One folder at a time (one file, for loose ones); it stops when a
      * scan starts (the scan runs it again when it ends) and waits while the scan is held.
      */
     async checkMissingArt() {
         if (this.artChecking || this.scanning) return;
         const items = this.store.data.items;
-        const byDir = new Map();
+        const byDir = new Map(), looseDirs = new Map(), listings = new Map();
+        const isLoose = (dir) => { if (!looseDirs.has(dir)) looseDirs.set(dir, this.isLoose(dir)); return looseDirs.get(dir); };
         for (const [p, rec] of Object.entries(items)) {
             if (rec.kind !== 'track' && rec.kind !== 'book') continue;
-            const dir = path.dirname(p);
-            let e = byDir.get(dir);
-            if (!e) byDir.set(dir, (e = { art: false, stale: false, paths: [] }));
+            const dir = path.dirname(p), loose = isLoose(dir);
+            const key = loose ? p : dir;
+            let e = byDir.get(key);
+            if (!e) byDir.set(key, (e = { art: false, stale: false, loose, paths: [] }));
             if (rec.art) e.art = true;
             else { e.paths.push(p); if (rec.artTry !== ART_LOOKUP) e.stale = true; }
         }
@@ -827,7 +944,7 @@ class Library extends EventEmitter {
             for (const [dir, e] of todo) {
                 await this.waitWhileHeld();
                 if (this.scanning) break;
-                let art = await this.folderCover(dir);
+                let art = e.loose ? await this.looseCover(dir, listings) : await this.folderCover(dir);
                 for (let i = 0; !art && i < e.paths.length && i < ART_TAG_LOOKS; i++) {
                     await this.waitWhileHeld();
                     if (this.scanning) break;

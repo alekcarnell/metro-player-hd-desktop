@@ -326,7 +326,7 @@ test('Devices sync copies audiobooks with their folders, into a phone’s own Au
 
 test('book files with the same name and size are told apart by their folders', () => {
     const { matchFiles } = require('../src/main/devices');
-    const book = (id, bookDir) => ({ id, kind: 'book', file: '01.mp3', size: 5, bookDir });
+    const book = (id, subdir) => ({ id, kind: 'book', file: '01.mp3', size: 5, subdir });
     const recs = [book('dune', 'Herbert/Dune'), book('emma', 'Austen/Emma'), book('d1', 'Set A/CD 1'), book('d2', 'Set B/CD 1')];
     const at = (p) => matchFiles(recs, [{ kind: 'book', path: p, size: 5 }])[0] || null;
     assert.equal(at('Audiobooks/Metro Player/Austen/Emma/01.mp3'), 'emma');
@@ -1060,7 +1060,7 @@ test('Library finds art in a Scans folder and above a disc folder, and checks so
     assert.ok(rec.art, 'old song gets art');
     assert.equal(changed, 1);
     rec.art = null;
-    rec.artTry = 2;
+    rec.artTry = 3;
     await lib.checkMissingArt();
     assert.equal(rec.art, null, 'already checked by this lookup: left alone');
     lib.flush();

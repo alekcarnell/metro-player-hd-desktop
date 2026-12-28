@@ -2,9 +2,10 @@
 // Sync targets. A "device" is any folder the user points at: a portable
 // player, a phone mounted as storage, a USB drive or an SD card. Syncing
 // copies files into Music/<Artist>/<Album>/ (videos into Videos/, pictures into
-// Pictures/<folder>/, audiobooks into Audiobooks/<folder>/) there. On an Android phone, videos
-// go in Movies/, and those three folders are the phone's own even when the user pointed at its
-// Music folder (see phoneFolder).
+// Pictures/<folder>/, audiobooks into Audiobooks/<folder>/, podcast episodes into
+// Podcasts/<series>/) there. On an Android phone, videos go in Movies/, and those four folders are
+// the phone's own even when the user pointed at its Music folder (see phoneFolder). An audiobook's
+// or series' cover goes with it as folder.jpg.
 //
 // A device can already hold music when it's set up, so its folder is scanned
 // and each file matched to the collection, cheapest check first:
@@ -39,8 +40,8 @@ function pictureRel(rec, src) {
 
 const MAX_NAME = 120; // the phone app cuts names to this too (Receiver.kt)
 
-/** An audiobook file's name on a device. A long one loses its middle, not its part number or its extension. */
-function bookFileName(file) {
+/** An audiobook file's or episode's name on a device. A long one loses its middle, not its part number or its extension. */
+function longFileName(file) {
     const ext = path.extname(file);
     const stem = path.basename(file, ext).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim() || 'part';
     const max = MAX_NAME - ext.length;
@@ -48,17 +49,21 @@ function bookFileName(file) {
 }
 
 /**
- * Where an audiobook file goes inside an audiobooks folder: the folders it has in the collection
- * (rec.bookDir, see Library.bookDirFor), then the file. Keeping the folders keeps each book
- * together and its "CD 2" folders apart, which is how the phone app tells books too.
+ * Where an audiobook file or podcast episode goes inside its folder on the device: the folders it has
+ * in the collection (rec.subdir, see Library.forSync), then the file. Keeping the folders keeps each
+ * book or series together and a book's "CD 2" folders apart, which is how the phone app tells them too.
  */
-function bookRel(rec, src) {
-    const dirs = (rec.bookDir || '').split(/[\\/]/).filter(Boolean).map((d) => safeName(d));
-    return path.join(...dirs, bookFileName(src));
+function subdirRel(rec, src) {
+    const dirs = (rec.subdir || '').split(/[\\/]/).filter(Boolean).map((d) => safeName(d));
+    return path.join(...dirs, longFileName(src));
 }
 
 /** The kinds that go in a folder of their own (top), and keep their collection folders there. */
-const OWN_FOLDER = { picture: { top: 'Pictures', rel: pictureRel }, book: { top: 'Audiobooks', rel: bookRel } };
+const OWN_FOLDER = {
+    picture: { top: 'Pictures', rel: pictureRel },
+    book: { top: 'Audiobooks', rel: subdirRel },
+    podcast: { top: 'Podcasts', rel: subdirRel },
+};
 
 /** Where each kind but music goes on an Android phone: the phone's standard folder for it, which is what the phone app reads. */
 const PHONE_FOLDER = {
@@ -73,7 +78,7 @@ const PHONE_FOLDER = {
  */
 async function phoneFolder(root, top) {
     const at = [root];
-    if (['music', 'videos', 'movies', 'pictures', 'audiobooks'].includes(path.basename(root).toLowerCase())) at.push(path.dirname(root));
+    if (['music', 'videos', 'movies', 'pictures', 'audiobooks', 'podcasts'].includes(path.basename(root).toLowerCase())) at.push(path.dirname(root));
     for (const dir of at) {
         if (await fsp.stat(path.join(dir, 'Android')).then((st) => st.isDirectory(), () => false)) return path.join(dir, top);
     }
@@ -84,7 +89,7 @@ const isOutside = (rel) => rel === '..' || rel.startsWith('..' + path.sep);
 
 /**
  * Where a synced file goes, relative to the device folder: Music/Artist/Album/file, Videos/file,
- * Pictures/folder/file or Audiobooks/folder/file. When the chosen folder is itself called Music (or Videos, for videos),
+ * Pictures/folder/file, Audiobooks/folder/file or Podcasts/series/file. When the chosen folder is itself called Music (or Videos, for videos),
  * that level is left out, so a phone's Music folder doesn't end up with Music/Music inside.
  */
 function destRel(root, rec, src) {
@@ -113,7 +118,7 @@ function deviceName(d) {
     return parts.join(' ') || d.name;
 }
 
-const SYNC_KINDS = ['track', 'video', 'picture', 'book'];
+const SYNC_KINDS = ['track', 'video', 'picture', 'book']; // as kept in the library; episodes are tracks there
 const MAX_DEPTH = 12;
 const INDEX_SAVE_MS = 10000; // during a check, save the device's index this often
 const DURATION_SLACK = 2; // seconds
@@ -127,19 +132,19 @@ function norm(s) {
 const nameKey = (file, size) => `${path.basename(file).toLowerCase()}|${size}`;
 
 /**
- * Lookup tables for matching device files, built from the collection's songs, videos, pictures and audiobooks.
+ * Lookup tables for matching device files, built from the collection's songs, videos, pictures, audiobooks and podcasts.
  * byRel: the relative path sync would write -> record; byName: "file|size" -> record;
- * byBook: "file|size" -> the audiobook files with that name and size (see matchBook);
+ * byFolder: "file|size" -> the audiobook files and episodes with that name and size (see matchByFolder);
  * byTitle: normalised "artist|title" -> records (keyed under both artist and album artist).
  */
 function buildLookup(records, root = '') {
-    const byRel = new Map(), byName = new Map(), byTitle = new Map(), byBook = new Map();
+    const byRel = new Map(), byName = new Map(), byTitle = new Map(), byFolder = new Map();
     for (const rec of records) {
-        if (rec.kind === 'book') {
-            for (const name of new Set([rec.file || '', bookFileName(rec.file || '')])) {
+        if (rec.kind === 'book' || rec.kind === 'podcast') {
+            for (const name of new Set([rec.file || '', longFileName(rec.file || '')])) {
                 const k = nameKey(name, rec.size);
-                if (!byBook.has(k)) byBook.set(k, []);
-                byBook.get(k).push(rec);
+                if (!byFolder.has(k)) byFolder.set(k, []);
+                byFolder.get(k).push(rec);
             }
             continue;
         }
@@ -161,22 +166,22 @@ function buildLookup(records, root = '') {
             byTitle.get(k).push(rec);
         }
     }
-    return { byRel, byName, byTitle, byBook };
+    return { byRel, byName, byTitle, byFolder };
 }
 
 /**
- * The audiobook file a device file is. Books cut into equal parts have an "01.mp3" of the same size
+ * The audiobook file or episode a device file is. Books cut into equal parts have an "01.mp3" of the same size
  * each, so the folder has to agree too: the one with the most folders in common, counting up from
  * the file, and at least the nearest. (A file loose in the audiobooks folder has none to compare.)
  */
-function matchBook(lookup, rel, size) {
-    const list = lookup.byBook.get(nameKey(rel, size));
+function matchByFolder(lookup, rel, size) {
+    const list = lookup.byFolder.get(nameKey(rel, size));
     if (!list) return null;
     const folders = (dir) => dir.split(/[\\/]/).filter((d) => d && d !== '.').map((d) => safeName(d).toLowerCase()).reverse();
     const there = folders(path.dirname(rel));
     let best = null, most = -1, tie = false;
     for (const rec of list) {
-        const own = folders(rec.bookDir || '');
+        const own = folders(rec.subdir || '');
         let n = 0;
         while (n < own.length && own[n] === there[n]) n++;
         if (own.length && !n) continue;
@@ -190,7 +195,7 @@ function matchBook(lookup, rel, size) {
 function matchByFile(lookup, rel, size) {
     const hit = lookup.byRel.get(rel.toLowerCase());
     if (hit && hit.size === size) return hit;
-    return lookup.byName.get(nameKey(rel, size)) || matchBook(lookup, rel, size);
+    return lookup.byName.get(nameKey(rel, size)) || matchByFolder(lookup, rel, size);
 }
 
 /** Check 3: the collection record for a device file's tags { artist, albumArtist, album, title, duration }. */
@@ -220,7 +225,7 @@ function matchFiles(records, files) {
     const lookup = buildLookup(records);
     const ids = new Set();
     for (const f of files) {
-        const hit = matchByFile(lookup, f.path, f.size) || (f.kind === 'picture' || f.kind === 'book' ? null : matchByTags(lookup, f));
+        const hit = matchByFile(lookup, f.path, f.size) || (Object.hasOwn(OWN_FOLDER, f.kind) ? null : matchByTags(lookup, f));
         f.id = hit ? hit.id : null;
         if (hit) ids.add(hit.id);
     }
@@ -311,6 +316,9 @@ async function copyTo(src, dest) {
         throw err;
     }
 }
+
+/** Whether a folder's file names include a cover. */
+const hasCover = (names) => names.some((n) => /^(cover|folder|front)\.(jpe?g|png|webp|gif)$/i.test(n));
 
 /** What the window calls a device file that isn't in the collection: it never sees the path. */
 const fileKey = (where) => `dev-${crypto.createHash('sha1').update(String(where)).digest('hex').slice(0, 20)}`;
@@ -449,14 +457,16 @@ class Devices {
         else if (d.space) ({ total, free } = d.space);
         const synced = d.synced.map((id) => this.library.recordFor(id)).filter(Boolean);
         const files = Object.values(this.index(slot).data.files);
-        const sizeOf = (kind) => synced.reduce((t, r) => t + (r.kind === kind ? r.size || 0 : 0), 0);
+        const isPodcast = (r) => r.kind === 'track' && this.library.audioType?.(this.library.pathFor(r.id)) === 'podcasts';
+        const bytes = { track: 0, video: 0, book: 0, podcast: 0, picture: 0 };
+        for (const r of synced) bytes[isPodcast(r) ? 'podcast' : r.kind] += r.size || 0;
         const pics = Object.values(this.index(slot).data.pics || {});
         return {
             slot, configured: true, connected, name: deviceName(d), path: d.path, total, free,
             wifi: d.wifi || null,
             playlists: this.playlistsOn(slot),
             synced: synced.length, syncedBytes: synced.reduce((t, r) => t + (r.size || 0), 0),
-            musicBytes: sizeOf('track'), videoBytes: sizeOf('video'), bookBytes: sizeOf('book'),
+            musicBytes: bytes.track, videoBytes: bytes.video, bookBytes: bytes.book, podcastBytes: bytes.podcast,
             pictureBytes: pics.reduce((t, f) => t + (f.size || 0), 0),
             scanned: Boolean(d.scannedAt), scannedAt: d.scannedAt || null, scanning: Boolean(this.scans[slot]),
             files: files.length, spaceAt: d.space?.at || null,
@@ -599,6 +609,7 @@ class Devices {
         };
         const besidePics = await besides('picture', 'image', oldPics);
         const besideBooks = await besides('book', 'audio', ix.data.books); // books inside the device folder are listed with the songs
+        const besidePodcasts = await besides('podcast', 'audio', ix.data.podcasts);
         const besideVideos = await besides('video', 'video', ix.data.videos);
         // Unplugged part-way: the list is incomplete, so keep last time's results rather than
         // dropping everything that wasn't reached.
@@ -609,6 +620,7 @@ class Devices {
         for (const [rel, st, kind] of list) if (kind === 'image') pics[rel] = { size: st.size, mtime: st.mtimeMs };
         ix.data.pics = { ...pics, ...besidePics };
         ix.data.books = besideBooks;
+        ix.data.podcasts = besidePodcasts;
         ix.data.videos = besideVideos;
         ix.data.besideDirs = besideDirs;
         delete ix.data.picDirs; // up to 0.1.3 the listings were of Pictures/Metro Player and Audiobooks/Metro Player
@@ -652,10 +664,10 @@ class Devices {
         const d = this.get(slot);
         if (!d) return null;
         const ix = this.index(slot);
-        const { tracks = [], videos = [], pictures = [], books = [] } = this.library.snapshot();
+        const { tracks = [], videos = [], pictures = [], books = [], podcasts = [] } = this.library.snapshot();
         // A video's record doesn't have its file name, which is what it's matched by.
         const clips = videos.map((v) => ({ ...v, file: path.basename(this.library.pathFor(v.id, 'video') || '') }));
-        const lookup = buildLookup([...tracks, ...clips, ...pictures, ...books.map((b) => this.library.forSync(path.join(b.dir, b.file), b))], d.path);
+        const lookup = buildLookup([...tracks, ...clips, ...pictures, ...[...books, ...podcasts].map((r) => this.library.forSync(path.join(r.dir, r.file), { ...r, kind: r.kind === 'podcast' ? 'track' : r.kind }))], d.path);
         const ids = new Set();
         let unknown = 0;
         for (const [rel, f] of Object.entries(ix.data.files)) {
@@ -665,8 +677,8 @@ class Devices {
             else if (f.tags !== undefined) unknown++;
         }
         const matched = ids.size;
-        for (const [rel, f] of Object.entries({ ...ix.data.pics, ...ix.data.books, ...ix.data.videos })) {
-            f.id = (mediaKind(rel) === 'audio' ? matchBook(lookup, rel, f.size) : lookup.byName.get(nameKey(rel, f.size)))?.id || null;
+        for (const [rel, f] of Object.entries({ ...ix.data.pics, ...ix.data.books, ...ix.data.podcasts, ...ix.data.videos })) {
+            f.id = (mediaKind(rel) === 'audio' ? matchByFolder(lookup, rel, f.size) : lookup.byName.get(nameKey(rel, f.size)))?.id || null;
             if (f.id) ids.add(f.id);
         }
         d.synced = [...ids];
@@ -676,7 +688,7 @@ class Devices {
     }
 
     /**
-     * Copies songs, videos, pictures and audiobooks to the device, then writes each playlist given ([{ id, name, ids }])
+     * Copies songs, videos, pictures, audiobooks and podcast episodes to the device, then writes each playlist given ([{ id, name, ids }])
      * as a .m3u8 file in Music/Playlists (see playlists.js), listing its songs where they are on
      * the device. Returns { copied, skipped, failed, total, playlists, error }.
      */
@@ -699,11 +711,11 @@ class Devices {
         const ix = this.index(slot);
         // Songs already on the device somewhere, even in another folder or format.
         const present = new Map();
-        for (const [rel, f] of Object.entries({ ...ix.data.files, ...ix.data.pics, ...ix.data.books, ...ix.data.videos })) if (f.id) present.set(f.id, rel);
+        for (const [rel, f] of Object.entries({ ...ix.data.files, ...ix.data.pics, ...ix.data.books, ...ix.data.podcasts, ...ix.data.videos })) if (f.id) present.set(f.id, rel);
         const jobs = ids
             .map((id) => [id, SYNC_KINDS.reduce((p, k) => p || this.library.pathFor(id, k), null), this.library.recordFor(id)])
             .filter(([, p]) => p)
-            .map(([id, p, rec]) => [id, p, rec.kind === 'book' ? this.library.forSync(p, rec) : rec]);
+            .map(([id, p, rec]) => [id, p, this.library.forSync ? this.library.forSync(p, rec) : rec]);
         const synced = new Set(d.synced);
         const folders = new FolderUpdates(d.path, (ix.data.dirs ||= {}));
         // A phone's folders for the other kinds: { dir, rel, folders }, with folders only when it's beside the device folder.
@@ -714,7 +726,8 @@ class Devices {
             const rel = path.relative(d.path, dir);
             homes[kind] = { dir, rel, folders: isOutside(rel) ? new FolderUpdates(dir, ((ix.data.besideDirs ||= {})[rel] ||= {})) : null };
         }
-        const besideList = { picture: 'pics', book: 'books', video: 'videos' };
+        const besideList = { picture: 'pics', book: 'books', podcast: 'podcasts', video: 'videos' };
+        const covered = new Set(); // folders whose cover has been seen to
         let copied = 0, skipped = 0, failed = 0, error = null;
         for (let i = 0; i < jobs.length; i++) {
             const [id, src, rec] = jobs[i];
@@ -724,6 +737,7 @@ class Devices {
             const listing = home?.folders || folders;
             const listed = path.relative(listing.root, dest);
             try {
+                const dir = path.dirname(dest);
                 let there = present.get(id);
                 // A video elsewhere on a phone (Videos, where sync used to put them) isn't one the phone app shows.
                 if (there && home && rec.kind === 'video' && path.relative(home.rel, there).startsWith('..')) there = null;
@@ -743,6 +757,12 @@ class Devices {
                     (rec.kind === 'picture' || home?.folders ? (ix.data[besideList[rec.kind]] ||= {}) : ix.data.files)[rel] = { size: now.size, mtime: now.mtimeMs, id };
                 }
                 synced.add(id);
+                const elsewhere = st && path.dirname(path.join(d.path, there)) !== dir;
+                if ((rec.kind === 'book' || rec.kind === 'podcast') && rec.subdir && rec.art && !elsewhere && !covered.has(dir)) {
+                    covered.add(dir);
+                    // A cover is a bonus: a book without one is still a book.
+                    await this.writeCover(ix, d.path, dir, rec.art, listing).catch((err) => console.warn('[devices] cover:', err.code || err.message));
+                }
             } catch (err) {
                 failed++;
                 error = err.code === 'ENOSPC'
@@ -764,6 +784,39 @@ class Devices {
         return { copied, skipped, failed, total: jobs.length, playlists: lists, error };
     }
 
+    /**
+     * Puts a book's or series' cover in its folder on the device as folder.jpg, where players and
+     * Android look for one, unless it has one already. The ones sync wrote are remembered in the
+     * index (covers: { folder: { file, art } }), to be replaced when the cover changes and to go
+     * when the last file beside them does.
+     */
+    async writeCover(ix, root, dir, art, listing) {
+        const src = this.library.artPath(art);
+        if (!src) return;
+        const covers = (ix.data.covers ||= {});
+        const key = path.relative(root, dir), was = covers[key];
+        const names = await fsp.readdir(dir);
+        const ours = was && names.includes(was.file);
+        if (ours ? was.art === art : hasCover(names)) return;
+        const file = `folder${path.extname(art)}`;
+        const listed = path.relative(listing.root, path.join(dir, file));
+        await listing.before(path.dirname(listed));
+        if (ours) await fsp.unlink(path.join(dir, was.file)); // over MTP a file can't be overwritten in place
+        await copyTo(src, path.join(dir, file));
+        listing.added(listed, 'image');
+        covers[key] = { file, art };
+    }
+
+    /** Removes the cover sync put in a folder once nothing else is left there. */
+    async dropCover(ix, root, key) {
+        const was = ix.data.covers?.[key];
+        if (!was) return;
+        const names = await fsp.readdir(path.join(root, key)).catch(() => []);
+        if (names.some((n) => n !== was.file)) return;
+        delete ix.data.covers[key];
+        await fsp.unlink(path.join(root, key, was.file)).catch(() => {});
+    }
+
     /** The device's songs that aren't in the collection. */
     strangers(slot) {
         if (!this.get(slot)) return [];
@@ -773,7 +826,7 @@ class Devices {
     }
 
     /**
-     * Deletes songs and audiobook files from the device for good: every copy of each one there. ids are collection ids,
+     * Deletes songs, audiobook files and episodes from the device for good: every copy of each one there. ids are collection ids,
      * or a stranger's id. Only files the last check listed can be deleted, and never one that is
      * the collection's own (a device folder that overlaps the music folder).
      * Returns { deleted: [ids], failed: [ids], missing: [ids] }; missing ones have no file in this folder.
@@ -788,7 +841,8 @@ class Devices {
         if (this.scans[slot]) await this.scans[slot].catch(() => {});
         const want = new Set(ids);
         const found = new Map(); // id -> its files
-        for (const [rel, f] of Object.entries({ ...this.index(slot).data.books, ...this.index(slot).data.files })) {
+        const ix = this.index(slot);
+        for (const [rel, f] of Object.entries({ ...ix.data.books, ...ix.data.podcasts, ...ix.data.files })) {
             if (mediaKind(rel) !== 'audio') continue;
             const id = f.id || fileKey(rel);
             if (want.has(id)) found.set(id, [...(found.get(id) || []), rel]);
@@ -814,18 +868,21 @@ class Devices {
             }
             (ok ? deleted : failed).push(id);
         }
-        for (const dir of new Set(gone.map((rel) => path.dirname(rel)))) await this.dropEmpty(d.path, dir);
+        for (const dir of new Set(gone.map((rel) => path.dirname(rel)))) {
+            await this.dropCover(ix, d.path, dir);
+            await this.dropEmpty(d.path, dir);
+        }
         // A check that began meanwhile may have listed them before they went.
         if (this.scans[slot]) await this.scans[slot].catch(() => {});
         this.dropFiles(slot, (rel) => gone.includes(rel));
         return { deleted, failed, missing: ids.filter((id) => !found.has(id)) };
     }
 
-    /** Removes an artist, album or book folder left empty, and the one above it if it's empty too. The device folder, its Music folder and a phone's Audiobooks folder stay. */
+    /** Removes an artist, album or book folder left empty, and the one above it if it's empty too. The device folder, its Music folder and a phone's Audiobooks and Podcasts folders stay. */
     async dropEmpty(root, relDir) {
-        const top = ['music', 'audiobooks'].includes(path.basename(root).toLowerCase()); // then the artists or books are the top folders
+        const top = ['music', 'audiobooks', 'podcasts'].includes(path.basename(root).toLowerCase()); // then the artists or books are the top folders
         for (let dir = relDir; dir !== '.' && (top || path.dirname(dir) !== '.'); dir = path.dirname(dir)) {
-            if (['..', 'audiobooks', 'metro player'].includes(path.basename(dir).toLowerCase())) return; // sync looks for these
+            if (['..', 'audiobooks', 'podcasts', 'metro player'].includes(path.basename(dir).toLowerCase())) return; // sync looks for these
             const abs = path.join(root, dir);
             try {
                 if ((await fsp.readdir(abs)).length) return;
@@ -837,9 +894,9 @@ class Devices {
     /** Takes files out of the slot's index (gone(rel, file) says which) and brings its synced list up to date. */
     dropFiles(slot, gone) {
         if (!this.get(slot)) return;
-        const { files, books = {} } = this.index(slot).data;
+        const { files, books = {}, podcasts = {} } = this.index(slot).data;
         let n = 0;
-        for (const list of [files, books]) for (const [rel, f] of Object.entries(list)) if (gone(rel, f)) { delete list[rel]; n++; }
+        for (const list of [files, books, podcasts]) for (const [rel, f] of Object.entries(list)) if (gone(rel, f)) { delete list[rel]; n++; }
         if (n) this.resolve(slot);
     }
 

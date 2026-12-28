@@ -24,5 +24,6 @@ export const I = {
     min: sv('<path d="M6 12.5h12"/>'),
     max: sv('<rect x="6" y="6" width="12" height="12"/>'),
     restore: sv('<rect x="5" y="8.5" width="10.5" height="10.5"/><path d="M8.5 8.5V5h10.5v10.5h-3.5"/>'),
+    download: sv('<path d="M12 4.5v10.5M7.5 11l4.5 4.5 4.5-4.5M5.5 19.5h13"/>'),
     slideshow: sv('<rect x="3.5" y="5" width="17" height="12"/><path class="f" d="M10 8.5v5l4.5-2.5z"/><path d="M8 20h8"/>'),
 };
